@@ -298,38 +298,6 @@ canvas {
   cursor: grabbing;
 }
 
-/* --- WebGL slice views: image canvas + overlay canvas stacked --- */
-.slice-stack {
-  position: relative;
-  flex: none;
-}
-
-.slice-stack > canvas {
-  position: absolute;
-  inset: 0;
-  width: 100%;
-  height: 100%;
-  max-width: none;
-  max-height: none;
-}
-
-/* Fallback when there is no volume data or no WebGL2: Kane's PNG slice on the overlay canvas */
-.slice-stack.png-mode {
-  display: contents;
-}
-
-.slice-stack.png-mode > #axialGL {
-  display: none;
-}
-
-.slice-stack.png-mode > canvas.slice-overlay {
-  position: static;
-  width: auto;
-  height: auto;
-  max-width: 100%;
-  max-height: 100%;
-}
-
 #axialCanvas[data-tool="include"],
 #axialCanvas[data-tool="exclude"] {
   cursor: cell;
@@ -388,4 +356,41 @@ canvas {
 .prompt-actions {
   display: flex;
   gap: 4px;
+}
+
+/* --- Window/level presets, fps display --- */
+.preset-buttons {
+  display: flex;
+  gap: 4px;
+  margin-top: 8px;
+}
+
+.preset-buttons .btn-small {
+  flex: 1;
+  padding: 3px 0;
+}
+
+.panel-hint {
+  margin: 6px 0 0;
+  font-size: 11px;
+  color: var(--muted);
+}
+
+.title-right {
+  display: flex;
+  align-items: center;
+  gap: 12px;
+}
+
+.fps-label {
+  font-family: ui-monospace, SFMono-Regular, Menlo, monospace;
+  color: var(--muted);
+}
+
+.fps-label.ok {
+  color: #4ade80;
+}
+
+.fps-label.slow {
+  color: #f87171;
 }

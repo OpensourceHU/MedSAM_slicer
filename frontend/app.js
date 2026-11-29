@@ -1,8 +1,12 @@
 import * as THREE from "three";
 import { OrbitControls } from "three/addons/controls/OrbitControls.js";
-import { API_BASE } from "./config.js";
+import { API_BASE, DISPLAY, WL_PRESETS } from "./config.js";
 import { SliceView } from "./slice-view.js";
+import { VolumeRenderer } from "./volume-renderer.js";
 import { loadVolumeData } from "./volume-data.js";
+import { segmentSlice, SEGMENTER_NAME } from "./segmentation.js";
+
+const PLANES = ["axial", "coronal", "sagittal"];
 
 const state = {
   filename: null,
@@ -13,9 +17,12 @@ const state = {
   threshold: 60,
   wireframe: false,
   images: { axial: null, coronal: null, sagittal: null },
-  useGL: false, // axial view drawn by WebGL from the volume (true) or from PNG slices (false)
+  useGL: false, // slice views drawn by WebGL from the volume (true) or from PNG slices (false)
   tool: "navigate", // "navigate" | "include" | "exclude"
   prompts: [], // click points: { x, y, z, label } with label 1 = include, 0 = exclude
+  maskOpacity: 0.5,
+  activeLabel: 1, // one label for now; the label manager (M8) comes in week 5
+  lastMask: null, // { slice, score, ms } of the last mask that arrived
 };
 
 const els = {
@@ -49,40 +56,179 @@ const els = {
     coronal: document.getElementById("coronalCanvas"),
     sagittal: document.getElementById("sagittalCanvas"),
   },
-  axialGL: document.getElementById("axialGL"),
-  axialStack: document.getElementById("axialStack"),
   metaRender: document.getElementById("metaRender"),
   toolButtons: document.querySelectorAll(".tool-btn"),
   activeToolLabel: document.getElementById("activeToolLabel"),
   promptInfo: document.getElementById("promptInfo"),
   undoPromptBtn: document.getElementById("undoPromptBtn"),
   clearPromptsBtn: document.getElementById("clearPromptsBtn"),
+  presetButtons: document.querySelectorAll("[data-preset]"),
+  fpsLabel: document.getElementById("fpsLabel"),
+  opacitySlider: document.getElementById("opacitySlider"),
+  opacityVal: document.getElementById("opacityVal"),
+  maskStatus: document.getElementById("maskStatus"),
+  maskInfo: document.getElementById("maskInfo"),
 };
 
 function clamp(v, min, max) {
   return Math.max(min, Math.min(max, v));
 }
 
-// --- WebGL axial view (falls back to Kane's PNG slices if WebGL2 is missing) ---
-let axialView = null;
+// --- WebGL slice views (fall back to Kane's PNG slices without WebGL2 or volume data) ---
+// One renderer holds the volume on the GPU once; each view copies its slice from it.
+let renderer = null;
+const views = {};
 try {
-  axialView = new SliceView(els.axialGL, els.canvases.axial, "axial");
+  renderer = new VolumeRenderer();
+  for (const plane of PLANES) {
+    views[plane] = new SliceView(els.canvases[plane], plane, renderer, (p) => requestRender([p]));
+  }
 } catch (err) {
-  console.warn("Axial view falls back to PNG slices:", err);
+  console.warn("Slice views fall back to PNG slices:", err);
+  renderer = null;
+}
+
+// Mirror a view left-right? (display convention, set in config.js)
+function flipFor(plane) {
+  return plane === "sagittal" ? DISPLAY.sagittalAnteriorLeft : DISPLAY.mirrorLeftRight;
 }
 
 function setRenderMode(useGL, source) {
   state.useGL = useGL;
-  els.axialStack.classList.toggle("png-mode", !useGL);
-  if (!useGL) {
-    axialView?.deactivate();
-    els.axialStack.style.width = "";
-    els.axialStack.style.height = "";
+  for (const plane of PLANES) {
+    if (useGL) views[plane].setGeometry(state.info.shape, state.info.spacing, flipFor(plane));
+    else views[plane]?.deactivate();
   }
   els.metaRender.textContent = useGL ? `WebGL (${source})` : "PNG slices";
 }
 
-// --- Click points (prompts for SAM2 later) ---
+// --- Drawing: all redraws are collected and done once per animation frame ---
+const pendingPlanes = new Set();
+let frameRequested = false;
+const perf = { burst: [], fps: null, drawMs: 0, lastShown: 0 };
+
+function requestRender(planes = PLANES) {
+  if (!state.useGL) return;
+  for (const p of planes) pendingPlanes.add(p);
+  if (!frameRequested) {
+    frameRequested = true;
+    requestAnimationFrame(renderFrame);
+  }
+}
+
+function renderFrame(time) {
+  frameRequested = false;
+  if (!state.useGL) {
+    pendingPlanes.clear();
+    return;
+  }
+  const start = performance.now();
+  for (const plane of pendingPlanes) views[plane].render(state);
+  pendingPlanes.clear();
+  recordFrame(time, performance.now() - start);
+}
+
+// fps = frames per second while the views keep redrawing (scrolling, dragging);
+// draw = time one redraw takes. Frames more than 250 ms apart start a new burst.
+function recordFrame(time, drawMs) {
+  const burst = perf.burst;
+  if (burst.length && time - burst.at(-1) > 250) burst.length = 0;
+  burst.push(time);
+  if (burst.length > 60) burst.shift();
+  perf.drawMs = drawMs;
+  if (burst.length >= 5) perf.fps = ((burst.length - 1) * 1000) / (burst.at(-1) - burst[0]);
+  if (time - perf.lastShown > 250) {
+    perf.lastShown = time;
+    showFps();
+  }
+}
+
+function showFps() {
+  const fps = perf.fps === null ? "-" : Math.round(perf.fps);
+  els.fpsLabel.textContent = `fps ${fps} · draw ${perf.drawMs.toFixed(1)} ms`;
+  els.fpsLabel.classList.toggle("ok", perf.fps !== null && perf.fps >= 30);
+  els.fpsLabel.classList.toggle("slow", perf.fps !== null && perf.fps < 30);
+}
+
+// M2 test: step through every slice of one plane, one per animation frame, redrawing
+// all three views each time (as when scrolling). In the browser console:
+//   await medsam.benchmarkScroll()        or   await medsam.benchmarkScroll("coronal")
+function benchmarkScroll(plane = "axial") {
+  return new Promise((resolve) => {
+    if (!state.useGL) {
+      resolve(null);
+      return;
+    }
+    const axis = { axial: ["z", 2], coronal: ["y", 1], sagittal: ["x", 0] }[plane];
+    const [key, dim] = axis;
+    const n = state.info.shape[dim];
+    const startValue = state.coords[key];
+    const times = [];
+    const draws = [];
+    let i = 0;
+    const step = (time) => {
+      state.coords[key] = i;
+      const t0 = performance.now();
+      for (const p of PLANES) views[p].render(state);
+      draws.push(performance.now() - t0);
+      times.push(time);
+      i += 1;
+      if (i < n) {
+        requestAnimationFrame(step);
+        return;
+      }
+      state.coords[key] = startValue;
+      syncUI();
+      requestRender();
+      update3DCrosshair();
+      const fps = ((times.length - 1) * 1000) / (times.at(-1) - times[0]);
+      const result = {
+        plane,
+        slices: n,
+        fps: Math.round(fps),
+        avgDrawMs: Number((draws.reduce((a, b) => a + b, 0) / draws.length).toFixed(2)),
+        maxDrawMs: Number(Math.max(...draws).toFixed(2)),
+      };
+      console.log("Scroll benchmark:", result);
+      resolve(result);
+    };
+    requestAnimationFrame(step);
+  });
+}
+
+// --- Window / level (sliders, presets, right-drag) ---
+let wlTimer = null;
+function setWindowLevel(window, level) {
+  state.window = clamp(Math.round(window), Number(els.windowSlider.min), Number(els.windowSlider.max));
+  state.level = clamp(Math.round(level), Number(els.levelSlider.min), Number(els.levelSlider.max));
+  syncUI();
+  if (state.useGL) {
+    requestRender(); // instant: only shader values change
+  } else {
+    clearTimeout(wlTimer);
+    wlTimer = setTimeout(refreshAllPlanes, 30);
+  }
+}
+
+// Right-drag in Navigate mode: left/right changes the window (contrast),
+// up/down the level (brightness). Sensitivity follows the current window.
+let wlDrag = null;
+function startWLDrag(event) {
+  wlDrag = { x: event.clientX, y: event.clientY, window: state.window, level: state.level };
+}
+window.addEventListener("mousemove", (e) => {
+  if (!wlDrag) return;
+  const perPixel = Math.max(wlDrag.window, 1) / 200;
+  setWindowLevel(
+    wlDrag.window + (e.clientX - wlDrag.x) * perPixel,
+    wlDrag.level + (e.clientY - wlDrag.y) * perPixel,
+  );
+});
+window.addEventListener("mouseup", () => {
+  wlDrag = null;
+});
+
+// --- Click points (prompts) and masks ---
 function setTool(tool) {
   state.tool = tool;
   for (const btn of els.toolButtons) btn.classList.toggle("active", btn.dataset.tool === tool);
@@ -102,31 +248,101 @@ function updatePromptInfo() {
     : "No points yet";
 }
 
-function addPrompt(event) {
-  const v = axialView.eventToVoxel(event, state.coords);
-  let label = state.tool === "include" ? 1 : 0;
-  if (event.button === 2) label = 1 - label; // right-click adds the opposite point
-  state.prompts.push({ x: v.x, y: v.y, z: v.z, label });
-  updatePromptInfo();
-  els.coordReadout.textContent = `Voxel: (${v.x}, ${v.y}, ${v.z}) · ${label ? "include" : "exclude"}`;
-  axialView.drawOverlay(state);
+function updateMaskInfo() {
+  if (!state.useGL) {
+    els.maskInfo.textContent = "Masks need the WebGL views";
+    return;
+  }
+  const n = renderer.labelCount(state.coords.z);
+  const last = state.lastMask;
+  if (!n) {
+    els.maskInfo.textContent = "No mask on this slice";
+    return;
+  }
+  const detail = last && last.slice === state.coords.z ? ` · score ${last.score} · ${last.ms} ms` : "";
+  els.maskInfo.textContent = `This slice: ${n} voxels${detail}`;
 }
 
-function removeLastPrompt() {
-  state.prompts.pop();
-  updatePromptInfo();
-  if (state.useGL) axialView.drawOverlay(state);
-}
-
-// The points of one axial slice in the format agreed for the backend:
+// The points of one axial slice in the agreed format for the backend:
 // { slice, points: [[x, y], ...], labels: [1, 0, ...] } in voxel coordinates.
 function promptsForSlice(z = state.coords.z) {
   const here = state.prompts.filter((p) => p.z === z);
   return { slice: z, points: here.map((p) => [p.x, p.y]), labels: here.map((p) => p.label) };
 }
 
-// For checking in the browser console: medsam.promptsForSlice()
-window.medsam = { state, promptsForSlice };
+// Ask for a new mask for slice z whenever its points change. Only the newest
+// answer per slice is used, so fast clicking never shows an outdated mask.
+const latestRequest = new Map(); // slice -> request number
+let requestCounter = 0;
+
+async function updateMaskForSlice(z) {
+  if (!state.useGL) return;
+  const filename = state.filename;
+  const prompt = promptsForSlice(z);
+  requestCounter += 1;
+  const id = requestCounter;
+  latestRequest.set(z, id);
+
+  if (!prompt.labels.includes(1)) {
+    // No include point left on this slice: no mask there
+    renderer.setLabelSlice(z, null, state.activeLabel);
+    updateMaskInfo();
+    requestRender();
+    return;
+  }
+
+  els.maskInfo.textContent = "Segmenting...";
+  const t0 = performance.now();
+  let result;
+  try {
+    result = await segmentSlice(prompt, state.info);
+  } catch (err) {
+    console.warn("Segmentation failed:", err);
+    els.maskInfo.textContent = "Segmentation failed (see console)";
+    return;
+  }
+  if (state.filename !== filename || latestRequest.get(z) !== id) return; // outdated answer
+  const [nx, ny] = state.info.shape;
+  if (result.slice !== z || result.width !== nx || result.height !== ny || result.mask.length !== nx * ny) {
+    console.warn("Mask does not fit this slice:", result);
+    return;
+  }
+  renderer.setLabelSlice(z, result.mask, state.activeLabel);
+  state.lastMask = { slice: z, score: result.score, ms: Math.round(performance.now() - t0) };
+  updateMaskInfo();
+  requestRender();
+}
+
+function addPrompt(event) {
+  const v = views.axial.eventToVoxel(event, state.coords);
+  let label = state.tool === "include" ? 1 : 0;
+  if (event.button === 2) label = 1 - label; // right-click adds the opposite point
+  state.prompts.push({ x: v.x, y: v.y, z: v.z, label });
+  updatePromptInfo();
+  els.coordReadout.textContent = `Voxel: (${v.x}, ${v.y}, ${v.z}) · ${label ? "include" : "exclude"}`;
+  requestRender(["axial"]);
+  updateMaskForSlice(v.z);
+}
+
+function removeLastPrompt() {
+  const p = state.prompts.pop();
+  updatePromptInfo();
+  if (p) updateMaskForSlice(p.z);
+  requestRender(["axial"]);
+}
+
+function clearPrompts() {
+  state.prompts = [];
+  latestRequest.clear();
+  state.lastMask = null;
+  if (state.useGL) renderer.clearLabels();
+  updatePromptInfo();
+  updateMaskInfo();
+  requestRender();
+}
+
+// For checking in the browser console: medsam.promptsForSlice(), await medsam.benchmarkScroll()
+window.medsam = { state, promptsForSlice, benchmarkScroll, perf, renderer, views };
 
 // --- Three.js 3D Surface Viewer ---
 const three = {
@@ -295,6 +511,7 @@ async function init() {
 
 async function loadVolume(filename) {
   state.filename = filename;
+  state.useGL = false; // stop drawing the previous volume while this one loads
   const res = await fetch(`${API_BASE}/volumes/${encodeURIComponent(filename)}/info`);
   const info = await res.json();
   state.info = info;
@@ -326,24 +543,27 @@ async function loadVolume(filename) {
   els.metaSpacing.textContent = info.spacing.map((s) => s.toFixed(2)).join(" × ");
   els.metaRange.textContent = `${info.min_val.toFixed(0)} ~ ${info.max_val.toFixed(0)}`;
 
-  // Points belong to one volume; start empty
+  // Points and masks belong to one volume; start empty
   state.prompts = [];
+  state.lastMask = null;
+  latestRequest.clear();
 
   // Whole volume into the GPU once (server /data, else frontend/dev/<name>.bin)
   let volume = null;
-  if (axialView) {
+  if (renderer) {
     els.metaRender.textContent = "loading volume...";
     volume = await loadVolumeData(filename, info);
+    if (state.filename !== filename) return; // another volume was picked meanwhile
     if (volume) {
       try {
-        axialView.setVolume(volume.data, info.shape, info.spacing);
+        renderer.setVolume(volume.data, info.shape);
       } catch (err) {
         console.warn(err);
         volume = null;
       }
     }
   }
-  if (state.filename !== filename) return; // another volume was picked meanwhile
+  if (state.filename !== filename) return;
   setRenderMode(Boolean(volume), volume?.source);
 
   syncUI();
@@ -374,6 +594,7 @@ function syncUI() {
   els.levelVal.textContent = Math.round(state.level);
 
   updatePromptInfo();
+  updateMaskInfo();
 }
 
 function getSliceIndex(plane) {
@@ -384,8 +605,8 @@ function getSliceIndex(plane) {
 
 function fetchPlane(plane) {
   if (!state.filename) return;
-  if (plane === "axial" && state.useGL) {
-    axialView.render(state); // drawn in the browser, no server request
+  if (state.useGL) {
+    requestRender([plane]); // drawn in the browser, no server request
     return;
   }
   const idx = getSliceIndex(plane);
@@ -408,8 +629,8 @@ function refreshAllPlanes() {
 }
 
 function drawPlane(plane) {
-  if (plane === "axial" && state.useGL) {
-    axialView.drawOverlay(state); // crosshair and points only; the image is WebGL
+  if (state.useGL) {
+    requestRender([plane]); // image, crosshair and points are drawn together
     return;
   }
   const canvas = els.canvases[plane];
@@ -461,15 +682,11 @@ function redrawCrosshairs() {
 
 function handleCanvasPointer(plane, event) {
   if (!state.info) return;
-  if (plane === "axial" && state.useGL) {
-    // The overlay is drawn at screen resolution, so convert through the view
-    const v = axialView.eventToVoxel(event, state.coords);
-    state.coords.x = v.x;
-    state.coords.y = v.y;
-    fetchPlane("coronal");
-    fetchPlane("sagittal");
-    axialView.drawOverlay(state);
+  if (state.useGL) {
+    // Linked crosshair: a click in any view moves the other two views
+    state.coords = views[plane].eventToVoxel(event, state.coords);
     syncUI();
+    requestRender();
     update3DCrosshair();
     return;
   }
@@ -534,25 +751,23 @@ els.sagittalSlider.addEventListener("input", (e) => {
   redrawCrosshairs();
 });
 
-let wlTimer = null;
 function onWLChange() {
-  state.window = Number(els.windowSlider.value);
-  state.level = Number(els.levelSlider.value);
-  syncUI();
-  if (state.useGL) axialView.render(state); // instant: only shader values change
-  clearTimeout(wlTimer);
-  wlTimer = setTimeout(refreshAllPlanes, 30);
+  setWindowLevel(Number(els.windowSlider.value), Number(els.levelSlider.value));
 }
 els.windowSlider.addEventListener("input", onWLChange);
 els.levelSlider.addEventListener("input", onWLChange);
 
 els.resetWLBtn.addEventListener("click", () => {
   if (!state.info) return;
-  state.window = state.info.default_window;
-  state.level = state.info.default_level;
-  syncUI();
-  refreshAllPlanes();
+  setWindowLevel(state.info.default_window, state.info.default_level);
 });
+
+for (const btn of els.presetButtons) {
+  btn.addEventListener("click", () => {
+    const preset = WL_PRESETS[btn.dataset.preset];
+    if (state.info && preset) setWindowLevel(preset.window, preset.level);
+  });
+}
 
 els.thresholdSlider.addEventListener("input", (e) => {
   els.thresholdVal.textContent = e.target.value;
@@ -567,15 +782,27 @@ els.wireframeToggle.addEventListener("change", (e) => {
   }
 });
 
+els.opacitySlider.addEventListener("input", (e) => {
+  state.maskOpacity = Number(e.target.value) / 100;
+  els.opacityVal.textContent = `${e.target.value}%`;
+  requestRender(); // one uniform: all three views change in the same frame (M6)
+});
+
 for (const plane of ["axial", "coronal", "sagittal"]) {
   const canvas = els.canvases[plane];
   let dragging = false;
 
   canvas.addEventListener("mousedown", (e) => {
-    if (plane === "axial" && state.useGL && isPromptTool()) {
-      addPrompt(e); // one point per click, no dragging
+    if (e.button === 2 && state.tool === "navigate") {
+      e.preventDefault();
+      startWLDrag(e); // right-drag: window/level
       return;
     }
+    if (plane === "axial" && state.useGL && isPromptTool()) {
+      if (e.button === 0 || e.button === 2) addPrompt(e); // one point per click, no dragging
+      return;
+    }
+    if (e.button !== 0) return;
     dragging = true;
     handleCanvasPointer(plane, e);
   });
@@ -614,11 +841,7 @@ for (const btn of els.toolButtons) {
   btn.addEventListener("click", () => setTool(btn.dataset.tool));
 }
 els.undoPromptBtn.addEventListener("click", removeLastPrompt);
-els.clearPromptsBtn.addEventListener("click", () => {
-  state.prompts = [];
-  updatePromptInfo();
-  if (state.useGL) axialView.drawOverlay(state);
-});
+els.clearPromptsBtn.addEventListener("click", clearPrompts);
 window.addEventListener("keydown", (e) => {
   if (e.target instanceof Element && e.target.closest("input, select, textarea")) return;
   const key = e.key.toLowerCase();
@@ -632,5 +855,7 @@ window.addEventListener("keydown", (e) => {
   }
 });
 setTool("navigate");
+els.maskStatus.textContent = "fake segmenter";
+els.maskStatus.title = `Segmenter: ${SEGMENTER_NAME}`;
 
 init();
