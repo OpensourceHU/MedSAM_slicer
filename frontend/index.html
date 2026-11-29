@@ -58,7 +58,6 @@
         <div class="prompt-row">
           <span id="promptInfo">No points yet</span>
           <span class="prompt-actions">
-            <button id="propagateBtn" class="btn-small" type="button" title="Bidirectional propagation from current slice">Propagate</button>
             <button id="undoPromptBtn" class="btn-small" type="button" title="Remove the last point (Ctrl+Z)">Undo</button>
             <button id="clearPromptsBtn" class="btn-small" type="button" title="Remove all points and the mask">Clear</button>
           </span>
@@ -80,6 +79,13 @@
         </div>
         <div class="prompt-row">
           <span id="maskInfo">No mask yet</span>
+        </div>
+        <div class="prompt-row">
+          <span id="propagateInfo">Not propagated yet</span>
+          <span class="prompt-actions">
+            <button id="propagateBtn" class="btn-small" type="button"
+              title="Carry the mask from the include points on this axial slice to the slices above and below (P)">Propagate</button>
+          </span>
         </div>
       </section>
 
@@ -149,6 +155,7 @@
         <ul>
           <li><strong>2D Views</strong>: Left-click/drag to move crosshair, scroll wheel to change slice</li>
           <li><strong>Tools</strong>: Include / Exclude place points on the axial view (right-click = the opposite point); keys N, I, E switch tools, Ctrl+Z undoes. Each change gives a new mask for that slice</li>
+          <li><strong>Propagate</strong> (P): carries the mask of the current axial slice to the slices above and below; the 3D view shows it as a surface</li>
           <li><strong>Window / Level</strong>: right-drag on any view in Navigate mode, or the CT presets</li>
           <li><strong>3D View</strong>: Left-drag to orbit, right-drag to pan, scroll wheel to zoom</li>
           <li><strong>Threshold</strong>: Adjust iso-surface level to inspect outer skin or inner bone</li>

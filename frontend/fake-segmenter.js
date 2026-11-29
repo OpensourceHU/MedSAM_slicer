@@ -1,23 +1,27 @@
-// Stand-in for SAM2 until Kane's WebSocket route exists.
+// Stand-in for SAM2 when the server has no /segment route (an older backend).
 //
 // Takes the points of one axial slice ({slice, points, labels}, voxel coordinates)
-// and after about 100 ms returns a mask in the format we propose for the server:
+// and after about 100 ms returns a mask in the same shape as the server answer:
 //   { slice, width, height, score, mask }   mask: Uint8Array(width * height), x fastest,
 //                                            1 = inside, 0 = outside
 // The fake mask is a disc of 12 mm around every include point, minus a disc of 6 mm
 // around every exclude point. Discs are round in millimetres, so voxel spacing counts.
+// Fake propagation repeats this on the slices above and below with shrinking discs
+// (a ball), and has no 3D mesh.
 
 const INCLUDE_RADIUS_MM = 12;
 const EXCLUDE_RADIUS_MM = 6;
 const DELAY_MS = 100;
 
-export async function fakeSegmentSlice(prompt, info) {
-  await new Promise((resolve) => setTimeout(resolve, DELAY_MS));
+const delay = (ms) => new Promise((resolve) => setTimeout(resolve, ms));
+
+function paintMask(prompt, info, includeMm, excludeMm) {
   const [nx, ny] = info.shape;
   const [sx, sy] = info.spacing;
   const mask = new Uint8Array(nx * ny);
 
   const paint = (cx, cy, radiusMm, value) => {
+    if (radiusMm <= 0) return;
     const rx = Math.ceil(radiusMm / sx);
     const ry = Math.ceil(radiusMm / sy);
     for (let y = Math.max(0, cy - ry); y <= Math.min(ny - 1, cy + ry); y++) {
@@ -30,11 +34,47 @@ export async function fakeSegmentSlice(prompt, info) {
   };
 
   prompt.points.forEach(([x, y], i) => {
-    if (prompt.labels[i] === 1) paint(x, y, INCLUDE_RADIUS_MM, 1);
+    if (prompt.labels[i] === 1) paint(x, y, includeMm, 1);
   });
   prompt.points.forEach(([x, y], i) => {
-    if (prompt.labels[i] === 0) paint(x, y, EXCLUDE_RADIUS_MM, 0);
+    if (prompt.labels[i] === 0) paint(x, y, excludeMm, 0);
   });
+  return mask;
+}
 
+export async function fakeSegmentSlice(prompt, info) {
+  await delay(DELAY_MS);
+  const [nx, ny] = info.shape;
+  const mask = paintMask(prompt, info, INCLUDE_RADIUS_MM, EXCLUDE_RADIUS_MM);
   return { slice: prompt.slice, width: nx, height: ny, score: 0.9, mask };
+}
+
+export async function fakePropagate(prompt, info, maxSteps) {
+  const t0 = performance.now();
+  await delay(3 * DELAY_MS);
+  const nz = info.shape[2];
+  const [sx, sy, sz] = info.spacing;
+  const masks = new Map();
+  let voxels = 0;
+  for (let d = -maxSteps; d <= maxSteps; d++) {
+    const z = prompt.slice + d;
+    if (z < 0 || z >= nz) continue;
+    const distMm = Math.abs(d) * sz;
+    const shrink = Math.sqrt(Math.max(0, 1 - (distMm / INCLUDE_RADIUS_MM) ** 2));
+    const mask = paintMask(prompt, info, INCLUDE_RADIUS_MM * shrink, EXCLUDE_RADIUS_MM * shrink);
+    let count = 0;
+    for (const v of mask) count += v;
+    if (!count) continue;
+    masks.set(z, mask);
+    voxels += count;
+  }
+  const zs = [...masks.keys()];
+  return {
+    masks,
+    sliceRange: zs.length ? [Math.min(...zs), Math.max(...zs)] : [prompt.slice, prompt.slice],
+    sliceCount: masks.size,
+    volumeMl: Math.round(voxels * sx * sy * sz) / 1000,
+    elapsedMs: Math.round(performance.now() - t0),
+    mesh: null,
+  };
 }
