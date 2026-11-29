@@ -1,10 +1,10 @@
 import * as THREE from "three";
 import { OrbitControls } from "three/addons/controls/OrbitControls.js";
-import { API_BASE, DISPLAY, WL_PRESETS } from "./config.js";
+import { API_BASE, DISPLAY, WL_PRESETS, PROPAGATE_MAX_STEPS } from "./config.js";
 import { SliceView } from "./slice-view.js";
-import { VolumeRenderer } from "./volume-renderer.js";
+import { VolumeRenderer, LABEL_COLORS } from "./volume-renderer.js";
 import { loadVolumeData } from "./volume-data.js";
-import { segmentSlice, SEGMENTER_NAME } from "./segmentation.js";
+import { segmentSlice, propagateFrom, detectSegmenter, segmenterMode } from "./segmentation.js";
 
 const PLANES = ["axial", "coronal", "sagittal"];
 
@@ -22,7 +22,9 @@ const state = {
   prompts: [], // click points: { x, y, z, label } with label 1 = include, 0 = exclude
   maskOpacity: 0.5,
   activeLabel: 1, // one label for now; the label manager (M8) comes in week 5
-  lastMask: null, // { slice, score, ms } of the last mask that arrived
+  lastMask: null, // { slice, detail } of the last mask that arrived
+  lastPropagation: null, // { sliceRange, sliceCount, volumeMl, elapsedMs } of the last propagation
+  maskMeshData: null, // 3D surface of the propagated mask, from the server
 };
 
 const els = {
@@ -68,6 +70,8 @@ const els = {
   opacityVal: document.getElementById("opacityVal"),
   maskStatus: document.getElementById("maskStatus"),
   maskInfo: document.getElementById("maskInfo"),
+  propagateBtn: document.getElementById("propagateBtn"),
+  propagateInfo: document.getElementById("propagateInfo"),
 };
 
 function clamp(v, min, max) {
@@ -259,7 +263,7 @@ function updateMaskInfo() {
     els.maskInfo.textContent = "No mask on this slice";
     return;
   }
-  const detail = last && last.slice === state.coords.z ? ` · score ${last.score} · ${last.ms} ms` : "";
+  const detail = last && last.slice === state.coords.z ? ` · ${last.detail}` : "";
   els.maskInfo.textContent = `This slice: ${n} voxels${detail}`;
 }
 
@@ -295,10 +299,12 @@ async function updateMaskForSlice(z) {
   const t0 = performance.now();
   let result;
   try {
-    result = await segmentSlice(prompt, state.info);
+    result = await segmentSlice(prompt, state.info, filename);
   } catch (err) {
     console.warn("Segmentation failed:", err);
-    els.maskInfo.textContent = "Segmentation failed (see console)";
+    if (state.filename === filename && latestRequest.get(z) === id) {
+      els.maskInfo.textContent = `Segmentation failed: ${err.message}`;
+    }
     return;
   }
   if (state.filename !== filename || latestRequest.get(z) !== id) return; // outdated answer
@@ -308,7 +314,8 @@ async function updateMaskForSlice(z) {
     return;
   }
   renderer.setLabelSlice(z, result.mask, state.activeLabel);
-  state.lastMask = { slice: z, score: result.score, ms: Math.round(performance.now() - t0) };
+  const ms = Math.round(performance.now() - t0);
+  state.lastMask = { slice: z, detail: segmenterMode() === "server" ? result.detail : `fake mask · ${ms} ms` };
   updateMaskInfo();
   requestRender();
 }
@@ -335,14 +342,101 @@ function clearPrompts() {
   state.prompts = [];
   latestRequest.clear();
   state.lastMask = null;
+  resetPropagation();
   if (state.useGL) renderer.clearLabels();
   updatePromptInfo();
   updateMaskInfo();
   requestRender();
 }
 
+// --- Propagation: the mask of one axial slice carried to the slices above and below ---
+// The server (SAM2 video predictor) answers with a mask per slice and a 3D surface of
+// the whole mask. Each slice goes into the mask texture, so all three views show it.
+// Until Kane's server reports progress, the button only shows that it is busy (M5 later).
+let propagationCounter = 0;
+
+function updatePropagateInfo(text) {
+  const p = state.lastPropagation;
+  els.propagateInfo.textContent =
+    text ??
+    (p
+      ? `z ${p.sliceRange[0]}–${p.sliceRange[1]} (${p.sliceCount} slices) · ${p.volumeMl} mL · ${(p.elapsedMs / 1000).toFixed(1)} s`
+      : "Not propagated yet");
+}
+
+function resetPropagation() {
+  propagationCounter += 1; // an answer still on its way is ignored
+  state.lastPropagation = null;
+  els.propagateBtn.disabled = false;
+  showMaskMesh(null);
+  updatePropagateInfo();
+}
+
+async function runPropagation(z = state.coords.z) {
+  if (!state.useGL || !state.filename) {
+    updatePropagateInfo("Propagation needs the WebGL views");
+    return;
+  }
+  const prompt = promptsForSlice(z);
+  if (!prompt.labels.includes(1)) {
+    updatePropagateInfo(`Add an include point on slice z = ${z} first`);
+    return;
+  }
+  const filename = state.filename;
+  propagationCounter += 1;
+  const id = propagationCounter;
+  els.propagateBtn.disabled = true;
+  updatePropagateInfo(`Propagating from z = ${z}...`);
+  try {
+    const result = await propagateFrom(prompt, state.info, filename, PROPAGATE_MAX_STEPS);
+    if (id !== propagationCounter || state.filename !== filename) return; // cleared or other volume
+    const [nx, ny] = state.info.shape;
+    for (const [sz, mask] of result.masks) {
+      if (mask.length === nx * ny) renderer.setLabelSlice(sz, mask, state.activeLabel);
+    }
+    state.lastPropagation = {
+      sliceRange: result.sliceRange,
+      sliceCount: result.sliceCount,
+      volumeMl: result.volumeMl,
+      elapsedMs: result.elapsedMs,
+    };
+    showMaskMesh(result.mesh);
+    updatePropagateInfo();
+    updateMaskInfo();
+    requestRender();
+  } catch (err) {
+    console.warn("Propagation failed:", err);
+    if (id === propagationCounter) updatePropagateInfo(`Propagation failed: ${err.message}`);
+  } finally {
+    if (id === propagationCounter) els.propagateBtn.disabled = false;
+  }
+}
+
+// The 3D surface of the mask (Kane's setMaskMesh3D), in the colour of the mask label,
+// so 2D and 3D show the same colour. Kept in state so a new skin surface keeps it.
+function showMaskMesh(meshData) {
+  state.maskMeshData = meshData ?? null;
+  if (!three.scene) return;
+  setMaskMesh3D(state.maskMeshData);
+  if (three.maskMesh) {
+    const [r, g, b] = LABEL_COLORS[state.activeLabel];
+    three.maskMesh.material.color.setRGB(r, g, b, THREE.SRGBColorSpace);
+  }
+}
+
 // For checking in the browser console: medsam.promptsForSlice(), await medsam.benchmarkScroll()
-window.medsam = { state, promptsForSlice, benchmarkScroll, perf, renderer, views };
+window.medsam = {
+  state,
+  promptsForSlice,
+  benchmarkScroll,
+  perf,
+  renderer,
+  views,
+  runPropagation,
+  get three() {
+    return three; // the 3D scene (defined further down)
+  },
+};
 
 // --- Three.js 3D Surface Viewer ---
 const three = {
@@ -351,6 +445,7 @@ const three = {
   renderer: null,
   controls: null,
   surfaceMesh: null,
+  maskMesh: null,
   crosshairGroup: new THREE.Group(),
 };
 
@@ -492,6 +587,39 @@ async function refresh3DMesh(threshold = null) {
   els.meshStatusLabel.textContent = `Threshold = ${Math.round(data.threshold)}`;
 }
 
+function setMaskMesh3D(meshData) {
+  if (three.maskMesh) {
+    three.scene.remove(three.maskMesh);
+    three.maskMesh.geometry.dispose();
+    three.maskMesh.material.dispose();
+    three.maskMesh = null;
+  }
+
+  const hasMask = meshData && meshData.face_count > 0;
+  if (three.surfaceMesh) {
+    three.surfaceMesh.material.transparent = hasMask;
+    three.surfaceMesh.material.opacity = hasMask ? 0.2 : 1.0;
+    three.surfaceMesh.material.depthWrite = !hasMask;
+    three.surfaceMesh.material.needsUpdate = true;
+  }
+  if (!hasMask) return;
+
+  const geom = new THREE.BufferGeometry();
+  geom.setAttribute("position", new THREE.BufferAttribute(new Float32Array(meshData.vertices), 3));
+  geom.setIndex(new THREE.BufferAttribute(new Uint32Array(meshData.faces), 1));
+  geom.computeVertexNormals();
+
+  const mat = new THREE.MeshStandardMaterial({
+    color: 0x38bdf8,
+    roughness: 0.4,
+    metalness: 0.05,
+    side: THREE.DoubleSide,
+    wireframe: state.wireframe,
+  });
+  three.maskMesh = new THREE.Mesh(geom, mat);
+  three.scene.add(three.maskMesh);
+}
+
 // --- 2D Slice Viewer ---
 async function init() {
   initThree();
@@ -547,6 +675,7 @@ async function loadVolume(filename) {
   state.prompts = [];
   state.lastMask = null;
   latestRequest.clear();
+  resetPropagation();
 
   // Whole volume into the GPU once (server /data, else frontend/dev/<name>.bin)
   let volume = null;
@@ -772,14 +901,16 @@ for (const btn of els.presetButtons) {
 els.thresholdSlider.addEventListener("input", (e) => {
   els.thresholdVal.textContent = e.target.value;
 });
-els.thresholdSlider.addEventListener("change", (e) => {
-  refresh3DMesh(Number(e.target.value));
+els.thresholdSlider.addEventListener("change", async (e) => {
+  await refresh3DMesh(Number(e.target.value));
+  if (state.maskMeshData) showMaskMesh(state.maskMeshData); // new skin surface: see-through again
 });
 els.wireframeToggle.addEventListener("change", (e) => {
   state.wireframe = e.target.checked;
   if (three.surfaceMesh) {
     three.surfaceMesh.material.wireframe = state.wireframe;
   }
+  if (three.maskMesh) three.maskMesh.material.wireframe = state.wireframe;
 });
 
 els.opacitySlider.addEventListener("input", (e) => {
@@ -842,6 +973,7 @@ for (const btn of els.toolButtons) {
 }
 els.undoPromptBtn.addEventListener("click", removeLastPrompt);
 els.clearPromptsBtn.addEventListener("click", clearPrompts);
+els.propagateBtn.addEventListener("click", () => runPropagation(state.coords.z));
 window.addEventListener("keydown", (e) => {
   if (e.target instanceof Element && e.target.closest("input, select, textarea")) return;
   const key = e.key.toLowerCase();
@@ -852,10 +984,17 @@ window.addEventListener("keydown", (e) => {
     if (key === "n" || key === "escape") setTool("navigate");
     else if (key === "i") setTool("include");
     else if (key === "e") setTool("exclude");
+    else if (key === "p" && !els.propagateBtn.disabled) runPropagation(state.coords.z);
   }
 });
 setTool("navigate");
-els.maskStatus.textContent = "fake segmenter";
-els.maskStatus.title = `Segmenter: ${SEGMENTER_NAME}`;
+els.maskStatus.textContent = "checking server...";
+detectSegmenter().then((mode) => {
+  const server = mode === "server";
+  els.maskStatus.textContent = server ? "SAM2 (server)" : "fake segmenter";
+  els.maskStatus.title = server
+    ? "Masks come from SAM2 on the server (/segment, /propagate)"
+    : "The server has no /segment route, so a disc around the points stands in for SAM2";
+});
 
 init();
