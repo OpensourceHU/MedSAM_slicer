@@ -49,30 +49,46 @@ export async function fakeSegmentSlice(prompt, info) {
   return { slice: prompt.slice, width: nx, height: ny, score: 0.9, mask };
 }
 
-export async function fakePropagate(prompt, info, maxSteps) {
+// Like the streaming route (docs/api-proposal.md): the start slice, then upwards, then
+// downwards, one slice at a time with progress; a direction ends where the ball ends.
+// Abort the signal to cancel; the slices sent so far stay.
+const SLICE_MS = 60;
+
+export async function fakePropagate(prompt, info, maxSteps, { signal, onSlice, onProgress } = {}) {
   const t0 = performance.now();
-  await delay(3 * DELAY_MS);
   const nz = info.shape[2];
   const [sx, sy, sz] = info.spacing;
-  const masks = new Map();
+  const total = 2 * maxSteps + 1;
+  const zs = [];
   let voxels = 0;
-  for (let d = -maxSteps; d <= maxSteps; d++) {
+  onProgress?.(0, total);
+
+  const step = async (d) => {
+    if (signal?.aborted) throw new DOMException("Cancelled", "AbortError");
+    await delay(SLICE_MS);
+    if (signal?.aborted) throw new DOMException("Cancelled", "AbortError");
     const z = prompt.slice + d;
-    if (z < 0 || z >= nz) continue;
+    if (z < 0 || z >= nz) return false;
     const distMm = Math.abs(d) * sz;
     const shrink = Math.sqrt(Math.max(0, 1 - (distMm / INCLUDE_RADIUS_MM) ** 2));
     const mask = paintMask(prompt, info, INCLUDE_RADIUS_MM * shrink, EXCLUDE_RADIUS_MM * shrink);
     let count = 0;
     for (const v of mask) count += v;
-    if (!count) continue;
-    masks.set(z, mask);
+    if (!count) return false; // stopping rule: the mask has ended
+    zs.push(z);
     voxels += count;
-  }
-  const zs = [...masks.keys()];
+    onSlice?.(z, mask);
+    onProgress?.(zs.length, total);
+    return true;
+  };
+
+  await step(0);
+  for (let d = 1; d <= maxSteps && (await step(d)); d++);
+  for (let d = -1; d >= -maxSteps && (await step(d)); d--);
+
   return {
-    masks,
     sliceRange: zs.length ? [Math.min(...zs), Math.max(...zs)] : [prompt.slice, prompt.slice],
-    sliceCount: masks.size,
+    sliceCount: zs.length,
     volumeMl: Math.round(voxels * sx * sy * sz) / 1000,
     elapsedMs: Math.round(performance.now() - t0),
     mesh: null,

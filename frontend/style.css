@@ -156,6 +156,42 @@ select {
   border-color: var(--accent);
 }
 
+.btn-small:disabled {
+  opacity: 0.4;
+  cursor: not-allowed;
+  border-color: var(--border);
+}
+
+/* Propagation progress: a filled bar, or a moving stripe when the server sends no progress */
+.progress {
+  height: 6px;
+  margin: 6px 0 2px;
+  border-radius: 3px;
+  background: var(--border);
+  overflow: hidden;
+}
+
+.progress[hidden] {
+  display: none;
+}
+
+.progress-bar {
+  height: 100%;
+  width: 0;
+  background: var(--accent);
+  transition: width 0.2s ease;
+}
+
+.progress.indeterminate .progress-bar {
+  width: 30%;
+  animation: progress-slide 1.2s ease-in-out infinite;
+}
+
+@keyframes progress-slide {
+  from { transform: translateX(-100%); }
+  to { transform: translateX(340%); }
+}
+
 .meta-grid {
   margin: 0;
   display: grid;
@@ -356,6 +392,19 @@ canvas {
 .prompt-actions {
   display: flex;
   gap: 4px;
+}
+
+/* Mask panel: Propagate / Cancel / Export on one row, their status lines below */
+.mask-actions {
+  margin-top: 8px;
+  display: flex;
+  gap: 4px;
+}
+
+.mask-line {
+  margin: 4px 0 0;
+  font-size: 11px;
+  color: var(--muted);
 }
 
 /* --- Window/level presets, fps display --- */

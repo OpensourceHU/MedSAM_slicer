@@ -8,8 +8,8 @@
   <script type="importmap">
     {
       "imports": {
-        "three": "https://unpkg.com/three@0.170.0/build/three.module.js",
-        "three/addons/": "https://unpkg.com/three@0.170.0/examples/jsm/"
+        "three": "./vendor/three/build/three.module.js",
+        "three/addons/": "./vendor/three/examples/jsm/"
       }
     }
   </script>
@@ -80,13 +80,19 @@
         <div class="prompt-row">
           <span id="maskInfo">No mask yet</span>
         </div>
-        <div class="prompt-row">
-          <span id="propagateInfo">Not propagated yet</span>
-          <span class="prompt-actions">
-            <button id="propagateBtn" class="btn-small" type="button"
-              title="Carry the mask from the include points on this axial slice to the slices above and below (P)">Propagate</button>
-          </span>
+        <div class="mask-actions">
+          <button id="propagateBtn" class="btn-small" type="button"
+            title="Carry the mask from the include points on this axial slice to the slices above and below (P)">Propagate</button>
+          <button id="cancelPropagateBtn" class="btn-small" type="button" disabled
+            title="Stop the propagation (Esc); slices that already arrived stay">Cancel</button>
+          <button id="exportBtn" class="btn-small" type="button" disabled
+            title="Save the mask as a NIfTI file in the scan's original orientation, to open in 3D Slicer or ITK-SNAP">Export</button>
         </div>
+        <div class="progress" id="propagateProgress" hidden>
+          <div class="progress-bar" id="propagateBar"></div>
+        </div>
+        <p class="mask-line" id="propagateInfo">Not propagated yet</p>
+        <p class="mask-line" id="exportInfo">No mask to export yet</p>
       </section>
 
       <section class="panel">
@@ -155,7 +161,8 @@
         <ul>
           <li><strong>2D Views</strong>: Left-click/drag to move crosshair, scroll wheel to change slice</li>
           <li><strong>Tools</strong>: Include / Exclude place points on the axial view (right-click = the opposite point); keys N, I, E switch tools, Ctrl+Z undoes. Each change gives a new mask for that slice</li>
-          <li><strong>Propagate</strong> (P): carries the mask of the current axial slice to the slices above and below; the 3D view shows it as a surface</li>
+          <li><strong>Propagate</strong> (P): carries the mask of the current axial slice to the slices above and below; the 3D view shows it as a surface. Cancel (Esc) stops it</li>
+          <li><strong>Export</strong>: saves the mask as NIfTI in the scan's original orientation</li>
           <li><strong>Window / Level</strong>: right-drag on any view in Navigate mode, or the CT presets</li>
           <li><strong>3D View</strong>: Left-drag to orbit, right-drag to pan, scroll wheel to zoom</li>
           <li><strong>Threshold</strong>: Adjust iso-surface level to inspect outer skin or inner bone</li>

@@ -32,7 +32,8 @@ VC_visual_computing/
 │   └── scripts/
 │       └── inspect_nifti.py         # CLI script to inspect dataset headers & preview
 ├── docs/
-│   └── decisions.md                 # Decision and scope log (date, decision, why)
+│   ├── decisions.md                 # Decision and scope log (date, decision, why)
+│   └── api-proposal.md              # Proposed routes: propagation with progress/Cancel, NIfTI export
 └── frontend/                        # Standalone HTML5 Canvas + WebGL2 + Three.js web app
     ├── index.html
     ├── style.css
@@ -41,8 +42,10 @@ VC_visual_computing/
     ├── volume-data.js               # Loads the whole volume (/data or dev file)
     ├── volume-renderer.js           # Shared WebGL2 renderer: volume + mask textures, shader
     ├── slice-view.js                # One slice view: size, crosshair, points, letters, clicks
-    ├── segmentation.js              # Talks to /segment and /propagate; decodes the masks
+    ├── segmentation.js              # Talks to /segment and /propagate(/stream); decodes the masks
     ├── fake-segmenter.js            # Stand-in masks when the server has no /segment route
+    ├── export-mask.js               # Export button: mask to the server, .nii.gz back
+    ├── vendor/three/                # Three.js 0.170.0 (MIT), served locally so the demo works offline
     └── tools/
         └── make_dev_volume.py       # Writes frontend/dev/<name>.bin test volumes
 ```
@@ -141,7 +144,8 @@ cd backend
 - **Window / Level** (week 2): sliders, CT presets (brain, soft tissue, bone), Reset to the percentile window, and right-drag on a view in the Navigate tool (left/right = contrast, up/down = brightness).
 - **Click Points** (week 1): Navigate / Include / Exclude tools (keys N, I, E, Escape). Include and exclude points on the axial view are stored in voxel coordinates and shown as green / red dots on their own slice; right-click adds the opposite point, Ctrl+Z undoes, Clear removes all points and the mask.
 - **Mask Overlay** (week 2): every change of the points on a slice asks the segmenter for that slice's mask, which is drawn in amber in all three views with an opacity slider. The masks come from SAM2 on the server (`/segment`); if the server has no such route, a fake segmenter (a disc around the include points) stands in. `frontend/segmentation.js` is the only file that talks to the segmenter.
-- **Propagation** (week 3, first version): the Propagate button (key P) sends the points of the current axial slice to `/propagate`; SAM2 carries the mask up to 15 slices up and down. Every returned slice goes into the mask texture, the 3D view shows the mask surface in the same colour over a see-through skin, and the Mask panel shows the slice range, volume in mL and time.
+- **Propagation** (week 3): the Propagate button (key P) sends the points of the current axial slice to the server; SAM2 carries the mask up to 15 slices up and down. Every returned slice goes into the mask texture, the 3D view shows the mask surface in the same colour over a see-through skin, and the Mask panel shows the slice range, volume in mL and time. A progress bar and Cancel (button or Esc) show and stop the run: with the streaming route of `docs/api-proposal.md` slices appear one by one with real progress; with the current `/propagate` the bar shows the elapsed time.
+- **Export** (M7, waiting for the server route): the Export button sends the mask to `POST /volumes/{file}/export` and downloads `<name>_mask.nii.gz` in the scan's original orientation. It stays disabled until the server has the route.
 
 ---
 
@@ -157,4 +161,6 @@ cd backend
 | `GET` | `/volumes/{filename}/data` | Whole volume as raw bytes (x fastest; `dtype` from `/info`) for the WebGL views |
 | `POST` | `/volumes/{filename}/segment` | SAM2 mask for one axial slice from `{slice, points, labels}` |
 | `POST` | `/volumes/{filename}/propagate` | SAM2 propagation from one slice (`max_steps` each way), mask per slice + 3D mask mesh |
+| `POST` | `/volumes/{filename}/propagate/stream` | Proposed (`docs/api-proposal.md`): the same, one JSON line per slice, Cancel by closing the request |
+| `POST` | `/volumes/{filename}/export` | Proposed (`docs/api-proposal.md`): mask bytes in, `.nii.gz` in the original orientation out |
 # MedSAM_slicer

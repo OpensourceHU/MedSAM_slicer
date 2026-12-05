@@ -4,7 +4,8 @@ import { API_BASE, DISPLAY, WL_PRESETS, PROPAGATE_MAX_STEPS } from "./config.js"
 import { SliceView } from "./slice-view.js";
 import { VolumeRenderer, LABEL_COLORS } from "./volume-renderer.js";
 import { loadVolumeData } from "./volume-data.js";
-import { segmentSlice, propagateFrom, detectSegmenter, segmenterMode } from "./segmentation.js";
+import { segmentSlice, propagateFrom, detectSegmenter, segmenterMode, serverRoutes } from "./segmentation.js";
+import { canExport, exportMask } from "./export-mask.js";
 
 const PLANES = ["axial", "coronal", "sagittal"];
 
@@ -25,6 +26,8 @@ const state = {
   lastMask: null, // { slice, detail } of the last mask that arrived
   lastPropagation: null, // { sliceRange, sliceCount, volumeMl, elapsedMs } of the last propagation
   maskMeshData: null, // 3D surface of the propagated mask, from the server
+  maskSlices: new Set(), // axial slices that hold mask voxels (for the Export button)
+  propagating: false,
 };
 
 const els = {
@@ -72,6 +75,11 @@ const els = {
   maskInfo: document.getElementById("maskInfo"),
   propagateBtn: document.getElementById("propagateBtn"),
   propagateInfo: document.getElementById("propagateInfo"),
+  cancelPropagateBtn: document.getElementById("cancelPropagateBtn"),
+  propagateProgress: document.getElementById("propagateProgress"),
+  propagateBar: document.getElementById("propagateBar"),
+  exportBtn: document.getElementById("exportBtn"),
+  exportInfo: document.getElementById("exportInfo"),
 };
 
 function clamp(v, min, max) {
@@ -290,6 +298,7 @@ async function updateMaskForSlice(z) {
   if (!prompt.labels.includes(1)) {
     // No include point left on this slice: no mask there
     renderer.setLabelSlice(z, null, state.activeLabel);
+    noteMaskSlice(z);
     updateMaskInfo();
     requestRender();
     return;
@@ -314,6 +323,7 @@ async function updateMaskForSlice(z) {
     return;
   }
   renderer.setLabelSlice(z, result.mask, state.activeLabel);
+  noteMaskSlice(z);
   const ms = Math.round(performance.now() - t0);
   state.lastMask = { slice: z, detail: segmenterMode() === "server" ? result.detail : `fake mask · ${ms} ms` };
   updateMaskInfo();
@@ -344,16 +354,27 @@ function clearPrompts() {
   state.lastMask = null;
   resetPropagation();
   if (state.useGL) renderer.clearLabels();
+  state.maskSlices.clear();
+  updateExportState();
   updatePromptInfo();
   updateMaskInfo();
   requestRender();
 }
 
+// Which axial slices hold mask voxels; the Export button needs at least one.
+function noteMaskSlice(z) {
+  if (renderer.labelCount(z) > 0) state.maskSlices.add(z);
+  else state.maskSlices.delete(z);
+  updateExportState();
+}
+
 // --- Propagation: the mask of one axial slice carried to the slices above and below ---
-// The server (SAM2 video predictor) answers with a mask per slice and a 3D surface of
-// the whole mask. Each slice goes into the mask texture, so all three views show it.
-// Until Kane's server reports progress, the button only shows that it is busy (M5 later).
+// SAM2 on the server follows the mask from slice to slice. With the streaming route
+// (docs/api-proposal.md) every slice is drawn as it arrives and the bar shows real progress;
+// with Kane's current /propagate the bar only shows that it is busy and the elapsed time.
+// Cancel (button or Esc) stops waiting; slices that already arrived stay.
 let propagationCounter = 0;
+let propagation = null; // { id, controller, t0, done, total, received, timer } while one runs
 
 function updatePropagateInfo(text) {
   const p = state.lastPropagation;
@@ -364,15 +385,48 @@ function updatePropagateInfo(text) {
       : "Not propagated yet");
 }
 
+function showProgress() {
+  const run = propagation;
+  const busy = Boolean(run);
+  els.propagateBtn.disabled = busy;
+  els.cancelPropagateBtn.disabled = !busy;
+  els.propagateProgress.hidden = !busy;
+  if (!busy) return;
+  const seconds = ((performance.now() - run.t0) / 1000).toFixed(0);
+  if (run.total) {
+    els.propagateProgress.classList.remove("indeterminate");
+    els.propagateBar.style.width = `${Math.round((100 * run.done) / run.total)}%`;
+    updatePropagateInfo(`Propagating: ${run.done} of up to ${run.total} slices · ${seconds} s`);
+  } else {
+    els.propagateProgress.classList.add("indeterminate");
+    els.propagateBar.style.width = "";
+    updatePropagateInfo(`Propagating… ${seconds} s (the server sends no progress yet)`);
+  }
+}
+
+function endPropagation() {
+  if (propagation) clearInterval(propagation.timer);
+  propagation = null;
+  state.propagating = false;
+  showProgress();
+  updateExportState();
+}
+
+function cancelPropagation() {
+  propagation?.controller.abort();
+}
+
 function resetPropagation() {
   propagationCounter += 1; // an answer still on its way is ignored
+  cancelPropagation();
+  endPropagation();
   state.lastPropagation = null;
-  els.propagateBtn.disabled = false;
   showMaskMesh(null);
   updatePropagateInfo();
 }
 
 async function runPropagation(z = state.coords.z) {
+  if (propagation) return;
   if (!state.useGL || !state.filename) {
     updatePropagateInfo("Propagation needs the WebGL views");
     return;
@@ -383,32 +437,95 @@ async function runPropagation(z = state.coords.z) {
     return;
   }
   const filename = state.filename;
+  const [nx, ny] = state.info.shape;
   propagationCounter += 1;
   const id = propagationCounter;
-  els.propagateBtn.disabled = true;
-  updatePropagateInfo(`Propagating from z = ${z}...`);
+  const run = { id, controller: new AbortController(), t0: performance.now(), done: 0, total: null, received: 0 };
+  run.timer = setInterval(() => propagation === run && showProgress(), 250);
+  propagation = run;
+  state.propagating = true;
+  state.lastPropagation = null;
+  showMaskMesh(null);
+  showProgress();
+  updateExportState();
+
+  const current = () => id === propagationCounter && state.filename === filename;
   try {
-    const result = await propagateFrom(prompt, state.info, filename, PROPAGATE_MAX_STEPS);
-    if (id !== propagationCounter || state.filename !== filename) return; // cleared or other volume
-    const [nx, ny] = state.info.shape;
-    for (const [sz, mask] of result.masks) {
-      if (mask.length === nx * ny) renderer.setLabelSlice(sz, mask, state.activeLabel);
-    }
+    const result = await propagateFrom(prompt, state.info, filename, PROPAGATE_MAX_STEPS, {
+      signal: run.controller.signal,
+      onSlice: (sz, mask) => {
+        if (!current() || mask.length !== nx * ny) return;
+        renderer.setLabelSlice(sz, mask, state.activeLabel);
+        noteMaskSlice(sz);
+        run.received += 1;
+        requestRender();
+      },
+      onProgress: (done, total) => {
+        run.done = done ?? 0;
+        run.total = total;
+        showProgress();
+      },
+    });
+    if (!current()) return;
     state.lastPropagation = {
       sliceRange: result.sliceRange,
       sliceCount: result.sliceCount,
       volumeMl: result.volumeMl,
       elapsedMs: result.elapsedMs,
     };
+    endPropagation();
     showMaskMesh(result.mesh);
     updatePropagateInfo();
-    updateMaskInfo();
-    requestRender();
   } catch (err) {
-    console.warn("Propagation failed:", err);
-    if (id === propagationCounter) updatePropagateInfo(`Propagation failed: ${err.message}`);
+    if (!current()) return;
+    endPropagation();
+    if (err.name === "AbortError") {
+      const kept = run.received ? `; the ${run.received} slices that arrived stay` : "";
+      const server = !serverRoutes().stream && segmenterMode() === "server"
+        ? " The server may still finish this run in the background."
+        : "";
+      updatePropagateInfo(`Cancelled${kept}.${server}`);
+    } else {
+      console.warn("Propagation failed:", err);
+      updatePropagateInfo(`Propagation failed: ${err.message}`);
+    }
   } finally {
-    if (id === propagationCounter) els.propagateBtn.disabled = false;
+    if (current()) {
+      updateMaskInfo();
+      requestRender();
+    }
+  }
+}
+
+// --- Export (M7): the mask as NIfTI in the scan's original orientation (server route) ---
+function updateExportState(text) {
+  const routeReady = canExport();
+  const hasMask = state.maskSlices.size > 0;
+  els.exportBtn.disabled = !routeReady || !hasMask || state.propagating || !state.useGL;
+  if (text !== undefined) {
+    els.exportInfo.textContent = text;
+    return;
+  }
+  els.exportInfo.textContent = !routeReady
+    ? "Export needs the server's /export route"
+    : hasMask
+      ? "Save the mask as NIfTI"
+      : "No mask to export yet";
+}
+
+async function runExport() {
+  if (els.exportBtn.disabled) return;
+  const filename = state.filename;
+  els.exportBtn.disabled = true;
+  updateExportState("Exporting…");
+  try {
+    const { name, bytes } = await exportMask(filename, renderer.labels);
+    if (state.filename === filename) updateExportState(`Saved ${name} (${(bytes / 1024).toFixed(0)} kB)`);
+  } catch (err) {
+    console.warn("Export failed:", err);
+    if (state.filename === filename) updateExportState(`Export failed: ${err.message}`);
+  } finally {
+    if (state.filename === filename) els.exportBtn.disabled = !canExport() || state.maskSlices.size === 0;
   }
 }
 
@@ -420,7 +537,15 @@ function showMaskMesh(meshData) {
   setMaskMesh3D(state.maskMeshData);
   if (three.maskMesh) {
     const [r, g, b] = LABEL_COLORS[state.activeLabel];
-    three.maskMesh.material.color.setRGB(r, g, b, THREE.SRGBColorSpace);
+    const material = three.maskMesh.material;
+    material.color.setRGB(r, g, b, THREE.SRGBColorSpace);
+    material.emissive.setRGB(r * 0.35, g * 0.35, b * 0.35, THREE.SRGBColorSpace);
+    // Drawn after the see-through skin (which writes no depth), so the many skin layers
+    // in front of it no longer dim it; it still hides its own back side.
+    material.transparent = true;
+    material.opacity = 1;
+    material.depthWrite = true;
+    three.maskMesh.renderOrder = 2;
   }
 }
 
@@ -433,6 +558,8 @@ window.medsam = {
   renderer,
   views,
   runPropagation,
+  cancelPropagation,
+  runExport,
   get three() {
     return three; // the 3D scene (defined further down)
   },
@@ -676,6 +803,8 @@ async function loadVolume(filename) {
   state.lastMask = null;
   latestRequest.clear();
   resetPropagation();
+  state.maskSlices.clear();
+  updateExportState();
 
   // Whole volume into the GPU once (server /data, else frontend/dev/<name>.bin)
   let volume = null;
@@ -974,6 +1103,8 @@ for (const btn of els.toolButtons) {
 els.undoPromptBtn.addEventListener("click", removeLastPrompt);
 els.clearPromptsBtn.addEventListener("click", clearPrompts);
 els.propagateBtn.addEventListener("click", () => runPropagation(state.coords.z));
+els.cancelPropagateBtn.addEventListener("click", cancelPropagation);
+els.exportBtn.addEventListener("click", runExport);
 window.addEventListener("keydown", (e) => {
   if (e.target instanceof Element && e.target.closest("input, select, textarea")) return;
   const key = e.key.toLowerCase();
@@ -981,7 +1112,8 @@ window.addEventListener("keydown", (e) => {
     e.preventDefault();
     removeLastPrompt();
   } else if (!e.ctrlKey && !e.metaKey && !e.altKey) {
-    if (key === "n" || key === "escape") setTool("navigate");
+    if (key === "escape" && propagation) cancelPropagation();
+    else if (key === "n" || key === "escape") setTool("navigate");
     else if (key === "i") setTool("include");
     else if (key === "e") setTool("exclude");
     else if (key === "p" && !els.propagateBtn.disabled) runPropagation(state.coords.z);
@@ -990,6 +1122,7 @@ window.addEventListener("keydown", (e) => {
 setTool("navigate");
 els.maskStatus.textContent = "checking server...";
 detectSegmenter().then((mode) => {
+  updateExportState();
   const server = mode === "server";
   els.maskStatus.textContent = server ? "SAM2 (server)" : "fake segmenter";
   els.maskStatus.title = server
