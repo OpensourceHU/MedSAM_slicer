@@ -8,8 +8,8 @@
   <script type="importmap">
     {
       "imports": {
-        "three": "https://unpkg.com/three@0.170.0/build/three.module.js",
-        "three/addons/": "https://unpkg.com/three@0.170.0/examples/jsm/"
+        "three": "./vendor/three/build/three.module.js",
+        "three/addons/": "./vendor/three/examples/jsm/"
       }
     }
   </script>
@@ -38,7 +38,7 @@
           <dt>Shape (X, Y, Z)</dt><dd id="metaShape">-</dd>
           <dt>Spacing (mm)</dt><dd id="metaSpacing">-</dd>
           <dt>Intensity Range</dt><dd id="metaRange">-</dd>
-          <dt>Axial view</dt><dd id="metaRender">-</dd>
+          <dt>Slice views</dt><dd id="metaRender">-</dd>
         </dl>
       </section>
 
@@ -58,17 +58,52 @@
         <div class="prompt-row">
           <span id="promptInfo">No points yet</span>
           <span class="prompt-actions">
-            <button id="propagateBtn" class="btn-small" type="button" title="Bidirectional propagation from current slice">Propagate</button>
             <button id="undoPromptBtn" class="btn-small" type="button" title="Remove the last point (Ctrl+Z)">Undo</button>
-            <button id="clearPromptsBtn" class="btn-small" type="button" title="Remove all points">Clear</button>
+            <button id="clearPromptsBtn" class="btn-small" type="button" title="Remove all points and the mask">Clear</button>
           </span>
         </div>
       </section>
 
       <section class="panel">
         <div class="panel-header">
+          <h2>Mask</h2>
+          <span class="mesh-stat" id="maskStatus" title="Which segmenter makes the masks">-</span>
+        </div>
+        <div class="control-group">
+          <label>
+            <span>Opacity</span>
+            <strong id="opacityVal">50%</strong>
+          </label>
+          <input id="opacitySlider" type="range" min="0" max="100" step="1" value="50"
+            title="How strongly the mask colour covers the image, in all three views" />
+        </div>
+        <div class="prompt-row">
+          <span id="maskInfo">No mask yet</span>
+        </div>
+        <label class="auto-line" for="autoPropagateToggle"
+          title="Start the propagation by itself shortly after each click, so there is no button to press (M5). Turn it off on a laptop without a GPU, where one run takes about a minute">
+          <input id="autoPropagateToggle" type="checkbox" checked />
+          <span>Propagate after each click</span>
+        </label>
+        <div class="mask-actions">
+          <button id="propagateBtn" class="btn-small" type="button"
+            title="Carry the mask from the include points on this axial slice to the slices above and below (P)">Propagate</button>
+          <button id="cancelPropagateBtn" class="btn-small" type="button" disabled
+            title="Stop the propagation (Esc); slices that already arrived stay">Cancel</button>
+          <button id="exportBtn" class="btn-small" type="button" disabled
+            title="Save the mask as a NIfTI file that opens on top of the scan in 3D Slicer or ITK-SNAP (written by the server when it has /export, otherwise in the browser)">Export</button>
+        </div>
+        <div class="progress" id="propagateProgress" hidden>
+          <div class="progress-bar" id="propagateBar"></div>
+        </div>
+        <p class="mask-line" id="propagateInfo">Not propagated yet</p>
+        <p class="mask-line" id="exportInfo">No mask to export yet</p>
+      </section>
+
+      <section class="panel">
+        <div class="panel-header">
           <h2>Window / Level</h2>
-          <button id="resetWLBtn" class="btn-small" type="button">Reset</button>
+          <button id="resetWLBtn" class="btn-small" type="button" title="Auto window from the 1st to 99th percentile of this volume (the MRI default)">Reset</button>
         </div>
         <div class="control-group">
           <label>
@@ -84,6 +119,12 @@
           </label>
           <input id="levelSlider" type="range" min="-1024" max="3000" step="1" />
         </div>
+        <div class="preset-buttons">
+          <button type="button" class="btn-small" data-preset="brain" title="CT brain: window 80, level 40">CT brain</button>
+          <button type="button" class="btn-small" data-preset="soft" title="CT soft tissue: window 400, level 40">Soft tissue</button>
+          <button type="button" class="btn-small" data-preset="bone" title="CT bone: window 1800, level 400">Bone</button>
+        </div>
+        <p class="panel-hint">Right-drag on a view (Navigate): left/right = contrast, up/down = brightness</p>
       </section>
 
       <section class="panel">
@@ -124,7 +165,10 @@
         <h2>Controls</h2>
         <ul>
           <li><strong>2D Views</strong>: Left-click/drag to move crosshair, scroll wheel to change slice</li>
-          <li><strong>Tools</strong>: Include / Exclude place points on the axial view (right-click = the opposite point); keys N, I, E switch tools, Ctrl+Z undoes</li>
+          <li><strong>Tools</strong>: Include / Exclude place points on the axial view (right-click = the opposite point); keys N, I, E switch tools, Ctrl+Z undoes. Each change gives a new mask for that slice</li>
+          <li><strong>Propagate</strong>: starts by itself shortly after each click (box "Propagate after each click"), or with the button or P; carries the mask of that axial slice to the slices above and below; the 3D view shows it as a surface. Cancel (Esc) stops it</li>
+          <li><strong>Export</strong>: saves the mask as NIfTI that opens on top of the scan in 3D Slicer or ITK-SNAP</li>
+          <li><strong>Window / Level</strong>: right-drag on any view in Navigate mode, or the CT presets</li>
           <li><strong>3D View</strong>: Left-drag to orbit, right-drag to pan, scroll wheel to zoom</li>
           <li><strong>Threshold</strong>: Adjust iso-surface level to inspect outer skin or inner bone</li>
         </ul>
@@ -155,14 +199,13 @@
       <div class="view-card">
         <div class="view-title">
           <span class="tag tag-axial">Axial</span>
-          <span class="slice-label" id="axialLabel">z = 0</span>
+          <span class="title-right">
+            <span class="fps-label" id="fpsLabel" title="Frames per second while the views redraw (M2 target: 30 or more), and the time one redraw of all three views takes">fps -</span>
+            <span class="slice-label" id="axialLabel">z = 0</span>
+          </span>
         </div>
         <div class="canvas-wrap">
-          <!-- WebGL image underneath, 2D overlay (crosshair, points, mouse) on top -->
-          <div class="slice-stack" id="axialStack">
-            <canvas id="axialGL"></canvas>
-            <canvas id="axialCanvas" class="slice-overlay"></canvas>
-          </div>
+          <canvas id="axialCanvas"></canvas>
         </div>
       </div>
 
