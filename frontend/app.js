@@ -1,11 +1,11 @@
 import * as THREE from "three";
 import { OrbitControls } from "three/addons/controls/OrbitControls.js";
-import { API_BASE, DISPLAY, WL_PRESETS, PROPAGATE_MAX_STEPS } from "./config.js";
+import { API_BASE, DISPLAY, WL_PRESETS, PROPAGATE_MAX_STEPS, AUTO_PROPAGATE, AUTO_PROPAGATE_DELAY_MS } from "./config.js";
 import { SliceView } from "./slice-view.js";
 import { VolumeRenderer, LABEL_COLORS } from "./volume-renderer.js";
 import { loadVolumeData } from "./volume-data.js";
 import { segmentSlice, propagateFrom, detectSegmenter, segmenterMode, serverRoutes } from "./segmentation.js";
-import { canExport, exportMask } from "./export-mask.js";
+import { exportMask, exportSource } from "./export-mask.js";
 
 const PLANES = ["axial", "coronal", "sagittal"];
 
@@ -28,6 +28,9 @@ const state = {
   maskMeshData: null, // 3D surface of the propagated mask, from the server
   maskSlices: new Set(), // axial slices that hold mask voxels (for the Export button)
   propagating: false,
+  autoPropagate: AUTO_PROPAGATE, // start propagation by itself after each click (M5)
+  propagated: null, // { from, slices } of the last propagation: which slices it wrote
+  volumeData: null, // the volume on the CPU too (Float32Array, x fastest), for medsam.probeGrey()
 };
 
 const els = {
@@ -80,6 +83,7 @@ const els = {
   propagateBar: document.getElementById("propagateBar"),
   exportBtn: document.getElementById("exportBtn"),
   exportInfo: document.getElementById("exportInfo"),
+  autoPropagateToggle: document.getElementById("autoPropagateToggle"),
 };
 
 function clamp(v, min, max) {
@@ -117,7 +121,7 @@ function setRenderMode(useGL, source) {
 // --- Drawing: all redraws are collected and done once per animation frame ---
 const pendingPlanes = new Set();
 let frameRequested = false;
-const perf = { burst: [], fps: null, drawMs: 0, lastShown: 0 };
+const perf = { burst: [], fps: null, drawMs: 0, lastShown: 0, loads: {} }; // loads: ms per volume (M1)
 
 function requestRender(planes = PLANES) {
   if (!state.useGL) return;
@@ -296,9 +300,12 @@ async function updateMaskForSlice(z) {
   latestRequest.set(z, id);
 
   if (!prompt.labels.includes(1)) {
-    // No include point left on this slice: no mask there
+    // No include point left on this slice: no mask there. If the last propagation
+    // started here, the slices it carried the mask to are cleared too.
     renderer.setLabelSlice(z, null, state.activeLabel);
     noteMaskSlice(z);
+    if (propagation?.from === z) cancelPropagation();
+    if (state.propagated?.from === z) clearPropagated();
     updateMaskInfo();
     requestRender();
     return;
@@ -328,6 +335,7 @@ async function updateMaskForSlice(z) {
   state.lastMask = { slice: z, detail: segmenterMode() === "server" ? result.detail : `fake mask · ${ms} ms` };
   updateMaskInfo();
   requestRender();
+  scheduleAutoPropagation(z);
 }
 
 function addPrompt(event) {
@@ -361,6 +369,12 @@ function clearPrompts() {
   requestRender();
 }
 
+// Slices with points of their own keep the mask from those points; propagation does
+// not overwrite them.
+function hasOwnPoints(z) {
+  return state.prompts.some((p) => p.z === z);
+}
+
 // Which axial slices hold mask voxels; the Export button needs at least one.
 function noteMaskSlice(z) {
   if (renderer.labelCount(z) > 0) state.maskSlices.add(z);
@@ -374,7 +388,7 @@ function noteMaskSlice(z) {
 // with Kane's current /propagate the bar only shows that it is busy and the elapsed time.
 // Cancel (button or Esc) stops waiting; slices that already arrived stay.
 let propagationCounter = 0;
-let propagation = null; // { id, controller, t0, done, total, received, timer } while one runs
+let propagation = null; // { id, from, controller, t0, done, total, received, slices, restart, timer } while one runs
 
 function updatePropagateInfo(text) {
   const p = state.lastPropagation;
@@ -396,11 +410,11 @@ function showProgress() {
   if (run.total) {
     els.propagateProgress.classList.remove("indeterminate");
     els.propagateBar.style.width = `${Math.round((100 * run.done) / run.total)}%`;
-    updatePropagateInfo(`Propagating: ${run.done} of up to ${run.total} slices · ${seconds} s`);
+    updatePropagateInfo(`Propagating: ${run.done} of up to ${run.total} slices · ${seconds} s${queuedNote()}`);
   } else {
     els.propagateProgress.classList.add("indeterminate");
     els.propagateBar.style.width = "";
-    updatePropagateInfo(`Propagating… ${seconds} s (the server sends no progress yet)`);
+    updatePropagateInfo(`Propagating… ${seconds} s (the server sends no progress yet)${queuedNote()}`);
   }
 }
 
@@ -412,7 +426,9 @@ function endPropagation() {
   updateExportState();
 }
 
+// Cancel button and Esc: stop the busy run and forget a run that was waiting.
 function cancelPropagation() {
+  stopAutoPropagation();
   propagation?.controller.abort();
 }
 
@@ -421,8 +437,76 @@ function resetPropagation() {
   cancelPropagation();
   endPropagation();
   state.lastPropagation = null;
+  state.propagated = null;
   showMaskMesh(null);
   updatePropagateInfo();
+}
+
+// Remove the mask from the slices the last propagation wrote (not from slices with
+// points of their own), e.g. when its start slice lost its last include point.
+function clearPropagated() {
+  const p = state.propagated;
+  state.propagated = null;
+  if (p) {
+    for (const s of p.slices) {
+      if (hasOwnPoints(s)) continue;
+      renderer.setLabelSlice(s, null, state.activeLabel);
+      noteMaskSlice(s);
+    }
+  }
+  state.lastPropagation = null;
+  showMaskMesh(null);
+  updatePropagateInfo();
+}
+
+// --- Automatic propagation (M5: "starts automatically after each prompt; no batch button") ---
+// A click gives the new mask of its slice at once; AUTO_PROPAGATE_DELAY_MS after the last
+// click the propagation starts from that slice. Never two runs at once: with the streaming
+// route (or the fake segmenter) the busy run is stopped and started again; Kane's one-shot
+// /propagate cannot be stopped on the server, so there the newest click waits until the
+// busy run ends, and work never piles up on the GPU.
+let autoTimer = null;
+let autoPending = null; // slice to propagate from as soon as the busy run ends
+
+function scheduleAutoPropagation(z) {
+  if (!state.autoPropagate) return;
+  clearTimeout(autoTimer);
+  autoTimer = setTimeout(() => {
+    autoTimer = null;
+    startAutoPropagation(z);
+  }, AUTO_PROPAGATE_DELAY_MS);
+}
+
+function startAutoPropagation(z) {
+  if (!state.autoPropagate || !state.useGL || !promptsForSlice(z).labels.includes(1)) return;
+  if (!propagation) {
+    runPropagation(z);
+    return;
+  }
+  autoPending = z;
+  if (canStopRun()) {
+    propagation.restart = true; // it ends quietly and the waiting run starts right away
+    propagation.controller.abort();
+  } else {
+    showProgress(); // shows that the newest click runs next
+  }
+}
+
+function stopAutoPropagation() {
+  clearTimeout(autoTimer);
+  autoTimer = null;
+  autoPending = null;
+}
+
+// A busy run really stops (not only the waiting) with the streaming route, and the
+// fake propagation in the browser stops at once too.
+function canStopRun() {
+  const routes = serverRoutes();
+  return routes.stream || !routes.propagate;
+}
+
+function queuedNote() {
+  return autoPending !== null ? " · your newest click runs next" : "";
 }
 
 async function runPropagation(z = state.coords.z) {
@@ -440,7 +524,17 @@ async function runPropagation(z = state.coords.z) {
   const [nx, ny] = state.info.shape;
   propagationCounter += 1;
   const id = propagationCounter;
-  const run = { id, controller: new AbortController(), t0: performance.now(), done: 0, total: null, received: 0 };
+  const run = {
+    id,
+    from: z,
+    controller: new AbortController(),
+    t0: performance.now(),
+    done: 0,
+    total: null,
+    received: 0,
+    slices: new Set(), // slices this run wrote
+    restart: false, // stopped to start again from a newer click (auto propagation)
+  };
   run.timer = setInterval(() => propagation === run && showProgress(), 250);
   propagation = run;
   state.propagating = true;
@@ -455,9 +549,11 @@ async function runPropagation(z = state.coords.z) {
       signal: run.controller.signal,
       onSlice: (sz, mask) => {
         if (!current() || mask.length !== nx * ny) return;
+        run.received += 1;
+        if (hasOwnPoints(sz)) return; // your own points decide this slice
         renderer.setLabelSlice(sz, mask, state.activeLabel);
         noteMaskSlice(sz);
-        run.received += 1;
+        run.slices.add(sz);
         requestRender();
       },
       onProgress: (done, total) => {
@@ -467,6 +563,13 @@ async function runPropagation(z = state.coords.z) {
       },
     });
     if (!current()) return;
+    // Slices the previous run reached but this one did not lose their old mask
+    for (const s of state.propagated?.slices ?? []) {
+      if (run.slices.has(s) || hasOwnPoints(s)) continue;
+      renderer.setLabelSlice(s, null, state.activeLabel);
+      noteMaskSlice(s);
+    }
+    state.propagated = { from: z, slices: run.slices };
     state.lastPropagation = {
       sliceRange: result.sliceRange,
       sliceCount: result.sliceCount,
@@ -479,7 +582,13 @@ async function runPropagation(z = state.coords.z) {
   } catch (err) {
     if (!current()) return;
     endPropagation();
-    if (err.name === "AbortError") {
+    if (run.slices.size) {
+      // Remember what this run wrote, so a later run or Undo can clear it
+      state.propagated = { from: z, slices: new Set([...(state.propagated?.slices ?? []), ...run.slices]) };
+    }
+    if (err.name === "AbortError" && run.restart) {
+      // Stopped for a newer click; the next run starts in finally
+    } else if (err.name === "AbortError") {
       const kept = run.received ? `; the ${run.received} slices that arrived stay` : "";
       const server = !serverRoutes().stream && segmenterMode() === "server"
         ? " The server may still finish this run in the background."
@@ -494,23 +603,26 @@ async function runPropagation(z = state.coords.z) {
       updateMaskInfo();
       requestRender();
     }
+    // A newer click waited for this run (auto propagation): start it now
+    if (autoPending !== null && !propagation && state.filename === filename) {
+      const next = autoPending;
+      autoPending = null;
+      if (promptsForSlice(next).labels.includes(1)) runPropagation(next);
+    }
   }
 }
 
-// --- Export (M7): the mask as NIfTI in the scan's original orientation (server route) ---
+// --- Export (M7): the mask as NIfTI that opens on top of the scan (export-mask.js) ---
+// Written by the server when it has /export (original voxel order), otherwise in the browser.
 function updateExportState(text) {
-  const routeReady = canExport();
   const hasMask = state.maskSlices.size > 0;
-  els.exportBtn.disabled = !routeReady || !hasMask || state.propagating || !state.useGL;
+  els.exportBtn.disabled = !hasMask || state.propagating || !state.useGL;
   if (text !== undefined) {
     els.exportInfo.textContent = text;
     return;
   }
-  els.exportInfo.textContent = !routeReady
-    ? "Export needs the server's /export route"
-    : hasMask
-      ? "Save the mask as NIfTI"
-      : "No mask to export yet";
+  const where = exportSource() === "server" ? "written by the server" : "written in the browser";
+  els.exportInfo.textContent = hasMask ? `Save the mask as NIfTI (${where})` : "No mask to export yet";
 }
 
 async function runExport() {
@@ -519,13 +631,13 @@ async function runExport() {
   els.exportBtn.disabled = true;
   updateExportState("Exporting…");
   try {
-    const { name, bytes } = await exportMask(filename, renderer.labels);
+    const { name, bytes } = await exportMask(filename, renderer.labels, state.info);
     if (state.filename === filename) updateExportState(`Saved ${name} (${(bytes / 1024).toFixed(0)} kB)`);
   } catch (err) {
     console.warn("Export failed:", err);
     if (state.filename === filename) updateExportState(`Export failed: ${err.message}`);
   } finally {
-    if (state.filename === filename) els.exportBtn.disabled = !canExport() || state.maskSlices.size === 0;
+    if (state.filename === filename) els.exportBtn.disabled = state.maskSlices.size === 0 || state.propagating;
   }
 }
 
@@ -549,6 +661,171 @@ function showMaskMesh(meshData) {
   }
 }
 
+// --- Measurements for the report and the scoping document's acceptance tests ---
+// In the browser console (F12, Console tab):
+//   await medsam.measureLoad()      M1: load time of every volume until its slices show
+//   await medsam.benchmarkScroll()  M2: frame rate while scrolling through all slices
+//   medsam.probeGrey()              M3: shown grey of 20 voxels against the window/level formula
+//   await medsam.measureClicks(50)  M4: click-to-overlay time, median and 95th percentile
+const nextFrame = () => new Promise((resolve) => requestAnimationFrame(() => resolve()));
+
+function percentile(sorted, p) {
+  if (!sorted.length) return null;
+  const i = Math.min(sorted.length - 1, Math.max(0, Math.ceil((p / 100) * sorted.length) - 1));
+  return sorted[i];
+}
+
+// Same pseudo-random sequence every time, so a measurement can be repeated exactly
+function seededRandom(seed) {
+  let x = seed;
+  return () => {
+    x = (x * 1103515245 + 12345) % 2147483648;
+    return x / 2147483648;
+  };
+}
+
+// M1: loads each volume of the list (or the given names), times it until the first frame
+// with its slices, then goes back to the volume you had. Points and masks are cleared.
+// The server keeps the last 4 volumes in memory, so the first run after starting it is
+// the honest one.
+async function measureLoad(files) {
+  const list = files ?? [...els.volumeSelect.options].map((o) => o.value);
+  const back = state.filename;
+  const rows = [];
+  for (const f of list) {
+    els.volumeSelect.value = f;
+    const t0 = performance.now();
+    await loadVolume(f);
+    await nextFrame();
+    const ms = Math.round(performance.now() - t0);
+    rows.push({ volume: f, shape: state.info.shape.join("×"), ms, under5s: ms < 5000 });
+  }
+  if (back && state.filename !== back) {
+    els.volumeSelect.value = back;
+    await loadVolume(back);
+  }
+  console.table(rows);
+  return rows;
+}
+
+// M3: draws the current axial slice one pixel per voxel without the mask, reads the
+// pixels back from the GPU and compares each with the window/level formula
+// grey = clamp((value - (level - window/2)) / window, 0, 1) * 255.
+// Voxels are picked where the grey is between black and white, so the formula is tested.
+function probeGrey(n = 20) {
+  if (!state.useGL || !state.volumeData) {
+    console.warn("probeGrey needs the WebGL views and a loaded volume");
+    return null;
+  }
+  const [nx, ny] = state.info.shape;
+  const z = state.coords.z;
+  const view = views.axial;
+  const { cols, rows } = view.layout();
+  renderer.draw(
+    { plane: "axial", index: z, flipCol: view.flipCol, window: state.window, level: state.level, opacity: 0 },
+    cols,
+    rows,
+  );
+  const gl = renderer.gl;
+  const pixels = new Uint8Array(cols * rows * 4);
+  gl.readPixels(0, 0, cols, rows, gl.RGBA, gl.UNSIGNED_BYTE, pixels);
+  requestRender(); // the views draw over the renderer's canvas again
+
+  const low = state.level - state.window / 2;
+  const greyOf = (value) => clamp((value - low) / Math.max(state.window, 1e-6), 0, 1);
+  const rand = seededRandom(12345);
+  const samples = [];
+  for (let tries = 0; samples.length < n && tries < 20000; tries++) {
+    const v = { x: Math.floor(rand() * nx), y: Math.floor(rand() * ny), z };
+    const value = state.volumeData[v.x + nx * (v.y + ny * z)];
+    const g = greyOf(value);
+    if ((g <= 0 || g >= 1) && tries < 10000) continue; // prefer voxels between black and white
+    const expected = Math.round(255 * g);
+    const { col, row } = view.toScreen(v);
+    const shown = pixels[4 * ((rows - 1 - row) * cols + col)]; // readPixels starts at the bottom row
+    samples.push({ x: v.x, y: v.y, z, value: Number(value.toFixed(2)), expected, shown, diff: shown - expected });
+  }
+  const maxDiff = Math.max(...samples.map((t) => Math.abs(t.diff)));
+  console.table(samples);
+  const result = { voxels: samples.length, z, window: state.window, level: state.level, maxDiff, pass: maxDiff <= 1 };
+  console.log(
+    `Probe: ${samples.length} voxels on axial z = ${z}, window ${state.window}, level ${state.level}: ` +
+      `largest difference ${maxDiff} of 255 grey levels (0 or 1 = rounding, so the formula holds)`,
+  );
+  return result;
+}
+
+// M4: repeats your clicks on the current axial slice n times, each time with the first
+// include point moved by up to 2 voxels (n slightly different clicks), and times each from
+// sending the points until the frame that shows the new mask. The first round is reported
+// apart: it may include encoding the slice. Afterwards the mask of your own points is back.
+async function measureClicks(n = 50) {
+  const z = state.coords.z;
+  const base = promptsForSlice(z);
+  if (!state.useGL || !base.labels.includes(1)) {
+    console.warn("Put an include point on this axial slice first (I and a click), then run it again");
+    return null;
+  }
+  const filename = state.filename;
+  const [nx, ny] = state.info.shape;
+  const autoWas = state.autoPropagate;
+  state.autoPropagate = false; // only the 2D mask is measured
+  stopAutoPropagation();
+  const firstInclude = base.labels.indexOf(1);
+  const rand = seededRandom(7);
+  const times = [];
+  const serverMs = [];
+  let cached = 0;
+  let first = null;
+  try {
+    for (let i = 0; i <= n; i++) {
+      const points = base.points.map((pt) => [...pt]);
+      if (i > 0) {
+        const pt = points[firstInclude];
+        pt[0] = clamp(pt[0] + Math.round(rand() * 4 - 2), 0, nx - 1);
+        pt[1] = clamp(pt[1] + Math.round(rand() * 4 - 2), 0, ny - 1);
+      }
+      const t0 = performance.now();
+      const result = await segmentSlice({ slice: z, points, labels: base.labels }, state.info, filename);
+      if (state.filename !== filename) return null;
+      renderer.setLabelSlice(z, result.mask, state.activeLabel);
+      requestRender();
+      await nextFrame();
+      const ms = performance.now() - t0;
+      if (i === 0) {
+        first = { ms: Math.round(ms), cached: Boolean(result.cacheHit) };
+        continue;
+      }
+      times.push(ms);
+      if (result.serverMs !== undefined) serverMs.push(result.serverMs);
+      if (result.cacheHit) cached += 1;
+    }
+  } finally {
+    if (state.filename === filename) await updateMaskForSlice(z); // your own mask again
+    state.autoPropagate = autoWas;
+  }
+  times.sort((a, b) => a - b);
+  serverMs.sort((a, b) => a - b);
+  const round = (v) => (v === null ? null : Math.round(v));
+  const result = {
+    clicks: times.length,
+    medianMs: round(percentile(times, 50)),
+    p95Ms: round(percentile(times, 95)),
+    minMs: round(times[0]),
+    maxMs: round(times.at(-1)),
+    serverMedianMs: serverMs.length ? round(percentile(serverMs, 50)) : null,
+    cachedOnServer: `${cached} of ${times.length}`,
+    firstClick: first,
+    pass: percentile(times, 50) < 300,
+  };
+  console.log(
+    `Click to overlay over ${result.clicks} clicks on axial z = ${z}: median ${result.medianMs} ms, ` +
+      `95th percentile ${result.p95Ms} ms (target: median under 300 ms)`,
+    result,
+  );
+  return result;
+}
+
 // For checking in the browser console: medsam.promptsForSlice(), await medsam.benchmarkScroll()
 window.medsam = {
   state,
@@ -560,6 +837,9 @@ window.medsam = {
   runPropagation,
   cancelPropagation,
   runExport,
+  measureLoad,
+  probeGrey,
+  measureClicks,
   get three() {
     return three; // the 3D scene (defined further down)
   },
@@ -765,8 +1045,10 @@ async function init() {
 }
 
 async function loadVolume(filename) {
+  const tLoad = performance.now(); // M1: load time until the slices show
   state.filename = filename;
   state.useGL = false; // stop drawing the previous volume while this one loads
+  state.volumeData = null;
   const res = await fetch(`${API_BASE}/volumes/${encodeURIComponent(filename)}/info`);
   const info = await res.json();
   state.info = info;
@@ -815,6 +1097,7 @@ async function loadVolume(filename) {
     if (volume) {
       try {
         renderer.setVolume(volume.data, info.shape);
+        state.volumeData = volume.data;
       } catch (err) {
         console.warn(err);
         volume = null;
@@ -828,6 +1111,13 @@ async function loadVolume(filename) {
   refreshAllPlanes();
   update3DCrosshair();
   refresh3DMesh(null);
+  // Logged once the first frame with the new slices is drawn
+  requestAnimationFrame(() => {
+    if (state.filename !== filename) return;
+    const ms = Math.round(performance.now() - tLoad);
+    perf.loads[filename] = ms;
+    console.log(`Loaded ${filename} (${info.shape.join("×")}) in ${ms} ms`);
+  });
 }
 
 function syncUI() {
@@ -1105,6 +1395,11 @@ els.clearPromptsBtn.addEventListener("click", clearPrompts);
 els.propagateBtn.addEventListener("click", () => runPropagation(state.coords.z));
 els.cancelPropagateBtn.addEventListener("click", cancelPropagation);
 els.exportBtn.addEventListener("click", runExport);
+els.autoPropagateToggle.checked = state.autoPropagate;
+els.autoPropagateToggle.addEventListener("change", () => {
+  state.autoPropagate = els.autoPropagateToggle.checked;
+  if (!state.autoPropagate) stopAutoPropagation();
+});
 window.addEventListener("keydown", (e) => {
   if (e.target instanceof Element && e.target.closest("input, select, textarea")) return;
   const key = e.key.toLowerCase();
@@ -1112,7 +1407,7 @@ window.addEventListener("keydown", (e) => {
     e.preventDefault();
     removeLastPrompt();
   } else if (!e.ctrlKey && !e.metaKey && !e.altKey) {
-    if (key === "escape" && propagation) cancelPropagation();
+    if (key === "escape" && (propagation || autoTimer)) cancelPropagation();
     else if (key === "n" || key === "escape") setTool("navigate");
     else if (key === "i") setTool("include");
     else if (key === "e") setTool("exclude");

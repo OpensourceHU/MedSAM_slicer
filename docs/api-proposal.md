@@ -3,7 +3,9 @@
 From Asen (front end) to Kane (server). Two new routes; the existing routes stay as they are.
 The front end is already built to this format and tested against a stand-in server; it finds the
 routes in `/openapi.json` and uses them as soon as they exist. Until then it falls back to the current
-`/propagate` (no progress, Cancel only stops waiting in the browser) and keeps the Export button disabled.
+`/propagate` (no progress, Cancel only stops waiting in the browser), and since 5 Dec the Export
+button writes the NIfTI in the browser (RAS voxel order with the matching affine; your route would
+restore the scan's original voxel order and is used as soon as it exists).
 
 ## 1. Propagation with progress and Cancel (M5)
 

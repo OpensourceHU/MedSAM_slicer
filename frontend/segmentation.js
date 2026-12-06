@@ -132,6 +132,8 @@ export async function segmentSlice(prompt, info, filename) {
     score: data.score,
     mask,
     detail: `predicted IoU ${data.score.toFixed(2)} · ${timing}`,
+    cacheHit: Boolean(data.cache_hit),
+    serverMs: (data.encode_ms ?? 0) + (data.predict_ms ?? 0),
   };
 }
 

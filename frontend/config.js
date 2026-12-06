@@ -24,5 +24,13 @@ export const WL_PRESETS = {
 };
 
 // Propagation: how many slices above and below the current slice the server may
-// follow the mask (Kane's /propagate allows 1 to 100).
-export const PROPAGATE_MAX_STEPS = 15;
+// follow the mask. 100 is the most Kane's /propagate allows; it covers a whole
+// 155-slice BraTS volume (M5 test). The server still stops earlier on each side
+// where the mask disappears (under 10 pixels), so small structures end by themselves.
+export const PROPAGATE_MAX_STEPS = 100;
+
+// Propagation starts by itself this long after the last click on a slice (M5 and the
+// assignment: no batch button). The box in the Mask panel turns it off, e.g. on a
+// laptop without a GPU, where one run takes about a minute.
+export const AUTO_PROPAGATE = true;
+export const AUTO_PROPAGATE_DELAY_MS = 800;

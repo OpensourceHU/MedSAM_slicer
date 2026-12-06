@@ -395,8 +395,23 @@ canvas {
 }
 
 /* Mask panel: Propagate / Cancel / Export on one row, their status lines below */
-.mask-actions {
+.auto-line {
   margin-top: 8px;
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  font-size: 12px;
+  color: var(--muted);
+  cursor: pointer;
+}
+
+.auto-line input {
+  accent-color: var(--accent);
+  margin: 0;
+}
+
+.mask-actions {
+  margin-top: 6px;
   display: flex;
   gap: 4px;
 }

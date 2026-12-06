@@ -125,6 +125,18 @@ Open the developer tools (F12), tab Console:
 - `medsam.promptsForSlice()` gives the points of the current axial slice as `{slice, points, labels}`,
   the body of `POST /segment` and `/propagate`.
 
+The acceptance tests of the scoping document (numbers for the report):
+
+| Test | In the console | Target |
+| :--- | :--- | :--- |
+| M1 load time | `await medsam.measureLoad()` loads every volume in the list, prints the time until its slices show, then goes back (clears points and masks). The server keeps 4 volumes in memory, so the first run after starting it is the honest one | under 5 s |
+| M2 frame rate | `await medsam.benchmarkScroll()` (also `"coronal"`, `"sagittal"`) | 30 fps or more |
+| M3 window/level | `medsam.probeGrey()` compares the shown grey of 20 voxels on the current axial slice with the formula | difference 0 or 1 (rounding) |
+| M4 click latency | Put an include point on the slice, then `await medsam.measureClicks(50)`: 50 slightly moved clicks, timed from sending until the frame that shows the mask; prints median and 95th percentile. Your own mask is back afterwards | median under 300 ms |
+| M5 propagation | The line under the Propagate button gives slice range, mL and time | 155 slices under 15 s |
+
+Every volume load is also logged in the console: `Loaded <file> (<shape>) in <ms> ms`.
+
 ### 4. Inspect NIfTI datasets via CLI (optional)
 
 ```bash
@@ -144,8 +156,8 @@ cd backend
 - **Window / Level** (week 2): sliders, CT presets (brain, soft tissue, bone), Reset to the percentile window, and right-drag on a view in the Navigate tool (left/right = contrast, up/down = brightness).
 - **Click Points** (week 1): Navigate / Include / Exclude tools (keys N, I, E, Escape). Include and exclude points on the axial view are stored in voxel coordinates and shown as green / red dots on their own slice; right-click adds the opposite point, Ctrl+Z undoes, Clear removes all points and the mask.
 - **Mask Overlay** (week 2): every change of the points on a slice asks the segmenter for that slice's mask, which is drawn in amber in all three views with an opacity slider. The masks come from SAM2 on the server (`/segment`); if the server has no such route, a fake segmenter (a disc around the include points) stands in. `frontend/segmentation.js` is the only file that talks to the segmenter.
-- **Propagation** (week 3): the Propagate button (key P) sends the points of the current axial slice to the server; SAM2 carries the mask up to 15 slices up and down. Every returned slice goes into the mask texture, the 3D view shows the mask surface in the same colour over a see-through skin, and the Mask panel shows the slice range, volume in mL and time. A progress bar and Cancel (button or Esc) show and stop the run: with the streaming route of `docs/api-proposal.md` slices appear one by one with real progress; with the current `/propagate` the bar shows the elapsed time.
-- **Export** (M7, waiting for the server route): the Export button sends the mask to `POST /volumes/{file}/export` and downloads `<name>_mask.nii.gz` in the scan's original orientation. It stays disabled until the server has the route.
+- **Propagation** (weeks 3–4): starts by itself 0.8 s after the last click on a slice (box "Propagate after each click"; untick it on a laptop without a GPU), or with the Propagate button (key P). The points of that axial slice go to the server and SAM2 carries the mask up to 100 slices up and down (`PROPAGATE_MAX_STEPS` in `frontend/config.js`), stopping earlier where the mask disappears. Never two runs at once: with the streaming route a busy run is stopped and restarted, with the current `/propagate` the newest click waits for the busy run. Slices with points of their own keep their own mask; slices an earlier run reached but the newest does not are cleared, and so is everything when the start slice loses its last include point. Every returned slice goes into the mask texture, the 3D view shows the mask surface in the same colour over a see-through skin, and the Mask panel shows the slice range, volume in mL and time. A progress bar and Cancel (button or Esc) show and stop the run: with the streaming route of `docs/api-proposal.md` slices appear one by one with real progress; with the current `/propagate` the bar shows the elapsed time.
+- **Export** (M7): the Export button downloads `<name>_mask.nii.gz`, which opens on top of the scan in 3D Slicer and ITK-SNAP. With the server route `POST /volumes/{file}/export` the server writes it in the scan's original voxel order; without it the browser writes the NIfTI itself (uint8, our RAS voxel order with the matching affine from `/info`, qform and sform set). Checked by reading both files with ITK: the mask lands on the same voxels of the original scan.
 
 ---
 
