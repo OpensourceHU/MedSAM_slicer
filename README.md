@@ -33,7 +33,8 @@ VC_visual_computing/
 │       └── inspect_nifti.py         # CLI script to inspect dataset headers & preview
 ├── docs/
 │   ├── decisions.md                 # Decision and scope log (date, decision, why)
-│   └── api-proposal.md              # Proposed routes: propagation with progress/Cancel, NIfTI export
+│   ├── api-proposal.md              # Proposed routes: propagation with progress/Cancel, NIfTI export
+│   └── measurements.md              # Acceptance tests M1–M7: method and measured results
 └── frontend/                        # Standalone HTML5 Canvas + WebGL2 + Three.js web app
     ├── index.html
     ├── style.css
