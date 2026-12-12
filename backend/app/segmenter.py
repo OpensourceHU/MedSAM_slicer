@@ -4,7 +4,7 @@ from dataclasses import dataclass
 from pathlib import Path
 import tempfile
 import time
-from typing import Sequence
+from typing import Iterator, Sequence
 
 import numpy as np
 from PIL import Image
@@ -223,3 +223,53 @@ class SAM2Segmenter:
                     masks_by_slice[int(frame_idx)] = mask_2d
 
         return masks_by_slice
+
+    def propagate_iter(
+        self,
+        volume_id: str,
+        vol_ras: np.ndarray,
+        start_slice: int,
+        points: Sequence[Sequence[float]],
+        labels: Sequence[int],
+        max_steps: int = 20,
+        min_pixels: int = 10,
+    ) -> Iterator[tuple[int, np.ndarray]]:
+        """The same propagation as propagate(), handing back each (z, mask) as soon as it is ready.
+
+        Yields at exactly the points where propagate() writes into its dict, in the same order,
+        so dict(propagate_iter(...)) equals propagate(...). The start slice comes up to three
+        times (the prompt, then the first frame of each pass), as it is overwritten there.
+        Used by the streaming route: stop asking for the next item (close the generator) and
+        SAM2 stops after the slice it is on.
+        """
+        video_pred = self._get_video_predictor()
+        pts_arr = np.asarray(points, dtype=np.float32)
+        lbl_arr = np.asarray(labels, dtype=np.int32)
+
+        amp_ctx = (
+            torch.autocast("cuda", dtype=torch.bfloat16)
+            if self.device == "cuda"
+            else torch.inference_mode()
+        )
+        with torch.inference_mode(), amp_ctx:
+            state = self._get_video_state(volume_id, vol_ras)
+            _, out_obj_ids, out_mask_logits = video_pred.add_new_points_or_box(
+                inference_state=state,
+                frame_idx=start_slice,
+                obj_id=1,
+                points=pts_arr,
+                labels=lbl_arr,
+            )
+            yield start_slice, (out_mask_logits[0, 0] > 0.0).cpu().numpy()
+
+            for reverse in (False, True):
+                for frame_idx, _obj_ids, mask_logits in video_pred.propagate_in_video(
+                    state,
+                    start_frame_idx=start_slice,
+                    max_frame_num_to_track=max_steps,
+                    reverse=reverse,
+                ):
+                    mask_2d = (mask_logits[0, 0] > 0.0).cpu().numpy()
+                    if frame_idx != start_slice and int(mask_2d.sum()) < min_pixels:
+                        break
+                    yield int(frame_idx), mask_2d

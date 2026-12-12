@@ -107,10 +107,10 @@ Requirement text and where we stand:
 - Starts automatically after each prompt: yes, 0.8 s after the last click (on by default). Since
   12 Dec there is no Propagate button any more (no batch button); see decisions.md.
 - Both directions from the prompted slice: yes.
-- Progress bar and Cancel: built in the front end. With the current `/propagate` the bar shows no
-  slice count and Cancel only stops the waiting in the browser; real progress and stopping SAM2 on
-  the server come with `POST /propagate/stream` (docs/api-proposal.md), which the front end uses as
-  soon as it exists.
+- Progress bar and Cancel: built in the front end. With `/propagate` (as measured above) the bar
+  shows no slice count and Cancel only stops the waiting in the browser. Since 12 Dec the backend has
+  `POST /propagate/stream` (docs/api-proposal.md): the bar counts slices and Cancel stops SAM2 on the
+  server; tested with a stand-in model, still to check on the RTX 4070.
 
 **Finding: the mask drifts.** The only stopping rule is "mask under 10 pixels". In run 1 the mask
 stopped by itself upwards but went down past the tumour onto tissue at the base of the brain; in
@@ -136,5 +136,5 @@ On BraTS 00000, 1 include and 3 exclude clicks gave predicted IoU 0.60.
 
 ## Open before the freeze (12 Dec)
 
-- `POST /propagate/stream` (Kane) for M5's progress and server-side Cancel, or say it on a slide.
+- Check `POST /propagate/stream` on the RTX 4070: the bar counts slices, Cancel stops SAM2.
 - Stopping rule against drift (Michaela), checked with Dice.
