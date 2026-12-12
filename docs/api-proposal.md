@@ -1,5 +1,9 @@
 # Proposal: progress, Cancel and export routes (29 Nov)
 
+**Status 12 Dec:** section 1 is built in the backend (`propagate_iter` in `backend/app/segmenter.py`,
+the route in `backend/app/main.py`, as sketched below plus a lock so two streamed runs never share
+SAM2's video state). Section 2 (`/export`) is still a proposal; the browser writes the export.
+
 From Asen (front end) to Kane (server). Two new routes; the existing routes stay as they are.
 The front end is already built to this format and tested against a stand-in server; it finds the
 routes in `/openapi.json` and uses them as soon as they exist. Until then it falls back to the current

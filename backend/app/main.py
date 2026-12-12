@@ -1,13 +1,18 @@
 """FastAPI entrypoint for MedSAM Slicer backend."""
 
+import asyncio
 import base64
 from dataclasses import asdict
 from functools import lru_cache
 from io import BytesIO
+import json
+import queue
+import threading
 import time
 
-from fastapi import FastAPI, HTTPException, Query, Response
+from fastapi import FastAPI, HTTPException, Query, Request, Response
 from fastapi.middleware.cors import CORSMiddleware
+from fastapi.responses import StreamingResponse
 import numpy as np
 from PIL import Image
 from pydantic import BaseModel, Field
@@ -218,3 +223,117 @@ def propagate_volume(
         "slices": encoded_slices,
         "mask_mesh": mask_mesh,
     }
+
+
+# --- Propagation with progress and Cancel (M5; docs/api-proposal.md, section 1) -----------------
+# The same work as /propagate, but each slice is sent as one NDJSON line as soon as SAM2 has it,
+# and closing the request (Cancel in the browser) stops SAM2 after the slice it is on.
+# /propagate above is unchanged; the front end uses this route when it is in /openapi.json.
+
+# One streamed run at a time on the video predictor: a new run (e.g. after a newer click)
+# waits until a cancelled one has stopped, so two threads never share SAM2's video state.
+_stream_lock = threading.Lock()
+
+
+def _propagation_summary(masks_by_slice: dict[int, np.ndarray], info, start_slice: int, elapsed_ms: float) -> dict:
+    """The fields /propagate returns besides the slices, computed the same way."""
+    nx, ny, nz = info.shape
+    mask_3d = np.zeros((nx, ny, nz), dtype=np.float32)
+    for z, mask_2d in masks_by_slice.items():
+        mask_3d[:, :, z] = np.rot90(mask_2d, k=-1).astype(np.float32)
+
+    voxel_count = int(mask_3d.sum())
+    sx, sy, sz = info.spacing
+    sorted_z = sorted(masks_by_slice.keys())
+    return {
+        "start_slice": start_slice,
+        "slice_range": [sorted_z[0], sorted_z[-1]] if sorted_z else [start_slice, start_slice],
+        "slice_count": len(sorted_z),
+        "voxel_count": voxel_count,
+        "volume_ml": round(voxel_count * sx * sy * sz / 1000.0, 3),
+        "elapsed_ms": elapsed_ms,
+        "mask_mesh": extract_mask_mesh(mask_3d, info.spacing, step_size=1),
+    }
+
+
+@app.post("/volumes/{filename}/propagate/stream")
+def propagate_volume_stream(
+    filename: str,
+    req: SegmentRequest,
+    request: Request,
+    max_steps: int = Query(15, ge=1, le=100),
+) -> StreamingResponse:
+    """Lines: {"type":"start"}, one {"type":"slice"} per slice, then {"type":"done"} or {"type":"error"}."""
+    if len(req.points) != len(req.labels):
+        raise HTTPException(status_code=400, detail="points and labels must have the same length")
+
+    try:
+        vol, info = load_volume_array(filename)
+    except FileNotFoundError as exc:
+        raise HTTPException(status_code=404, detail=str(exc)) from exc
+
+    nx, ny, nz = info.shape
+    if not 0 <= req.slice < nz:
+        raise HTTPException(status_code=400, detail=f"Axial slice {req.slice} out of range [0, {nz - 1}]")
+
+    rot_points = [[p[0], ny - 1 - p[1]] for p in req.points]
+    total = 2 * max_steps + 1  # upper bound: the stopping rule may end each direction earlier
+    events: queue.Queue = queue.Queue()
+    stop = threading.Event()
+
+    def work() -> None:
+        # SAM2 runs in this one thread for the whole run (torch inference and autocast
+        # modes are per thread); the response below only reads the queue.
+        try:
+            with _stream_lock:
+                if stop.is_set():
+                    return  # the browser left while an earlier run was stopping
+                t0 = time.perf_counter()
+                masks_by_slice: dict[int, np.ndarray] = {}
+                slices = get_segmenter().propagate_iter(
+                    volume_id=filename,
+                    vol_ras=vol,
+                    start_slice=req.slice,
+                    points=rot_points,
+                    labels=req.labels,
+                    max_steps=max_steps,
+                )
+                try:
+                    for z, mask_2d in slices:
+                        if stop.is_set():
+                            return  # Cancel: SAM2 does not start the next slice
+                        masks_by_slice[z] = mask_2d
+                        events.put({
+                            "type": "slice",
+                            "z": int(z),
+                            "done": len(masks_by_slice),
+                            "total": total,
+                            "mask_png_base64": _mask_to_png_base64(mask_2d),
+                        })
+                finally:
+                    slices.close()  # leaves SAM2's inference and autocast modes in this thread
+                elapsed_ms = round((time.perf_counter() - t0) * 1000.0, 2)
+                events.put({"type": "done", **_propagation_summary(masks_by_slice, info, req.slice, elapsed_ms)})
+        except Exception as exc:  # noqa: BLE001 - sent to the browser instead of a bare 500
+            events.put({"type": "error", "detail": str(exc)})
+        finally:
+            events.put(None)
+
+    async def lines():
+        threading.Thread(target=work, daemon=True).start()
+        try:
+            yield json.dumps({"type": "start", "start_slice": req.slice, "total": total}) + "\n"
+            # A plain generator is not enough: the server would keep computing after the
+            # browser closed the request. Checking for the disconnect between events stops it.
+            while not await request.is_disconnected():
+                try:
+                    event = await asyncio.to_thread(events.get, True, 0.25)
+                except queue.Empty:
+                    continue
+                if event is None:
+                    break
+                yield json.dumps(event) + "\n"
+        finally:
+            stop.set()  # SAM2 stops after the slice it is on
+
+    return StreamingResponse(lines(), media_type="application/x-ndjson")
