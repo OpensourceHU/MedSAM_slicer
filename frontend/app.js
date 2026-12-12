@@ -76,7 +76,6 @@ const els = {
   opacityVal: document.getElementById("opacityVal"),
   maskStatus: document.getElementById("maskStatus"),
   maskInfo: document.getElementById("maskInfo"),
-  propagateBtn: document.getElementById("propagateBtn"),
   propagateInfo: document.getElementById("propagateInfo"),
   cancelPropagateBtn: document.getElementById("cancelPropagateBtn"),
   propagateProgress: document.getElementById("propagateProgress"),
@@ -396,13 +395,14 @@ function updatePropagateInfo(text) {
     text ??
     (p
       ? `z ${p.sliceRange[0]}–${p.sliceRange[1]} (${p.sliceCount} slices) · ${p.volumeMl} mL · ${(p.elapsedMs / 1000).toFixed(1)} s`
-      : "Not propagated yet");
+      : state.autoPropagate
+        ? "Not propagated yet"
+        : "Propagation is off: tick the box to run it");
 }
 
 function showProgress() {
   const run = propagation;
   const busy = Boolean(run);
-  els.propagateBtn.disabled = busy;
   els.cancelPropagateBtn.disabled = !busy;
   els.propagateProgress.hidden = !busy;
   if (!busy) return;
@@ -1392,13 +1392,16 @@ for (const btn of els.toolButtons) {
 }
 els.undoPromptBtn.addEventListener("click", removeLastPrompt);
 els.clearPromptsBtn.addEventListener("click", clearPrompts);
-els.propagateBtn.addEventListener("click", () => runPropagation(state.coords.z));
 els.cancelPropagateBtn.addEventListener("click", cancelPropagation);
 els.exportBtn.addEventListener("click", runExport);
 els.autoPropagateToggle.checked = state.autoPropagate;
 els.autoPropagateToggle.addEventListener("change", () => {
   state.autoPropagate = els.autoPropagateToggle.checked;
   if (!state.autoPropagate) stopAutoPropagation();
+  // There is no Propagate button (M5: "no batch button"): ticking the box again runs the
+  // current slice, e.g. after clicking on a laptop without a GPU with the box off.
+  else if (!propagation) startAutoPropagation(state.coords.z);
+  if (!propagation) updatePropagateInfo();
 });
 window.addEventListener("keydown", (e) => {
   if (e.target instanceof Element && e.target.closest("input, select, textarea")) return;
@@ -1411,7 +1414,6 @@ window.addEventListener("keydown", (e) => {
     else if (key === "n" || key === "escape") setTool("navigate");
     else if (key === "i") setTool("include");
     else if (key === "e") setTool("exclude");
-    else if (key === "p" && !els.propagateBtn.disabled) runPropagation(state.coords.z);
   }
 });
 setTool("navigate");
