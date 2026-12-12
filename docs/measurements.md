@@ -23,7 +23,7 @@ from the Mask panel; ITK-SNAP and 3D Slicer 5.12.4 for the viewer comparisons.
 | M2 | Clicking in one view moves the other two; a 240 × 240 × 155 volume scrolls at 30 fps or more; a CT with thick slices looks as in ITK-SNAP | Linked crosshair; 131 / 133 / 142 fps (axial / coronal / sagittal); thick-slice CT has the same proportions as in ITK-SNAP | ✓ |
 | M3 | Displayed grey of a probed voxel matches the window/level formula | 20 voxels: difference 0 of 255 | ✓ |
 | M4 | Median click-to-overlay under 300 ms (target 150 ms) over 50 clicks | Median 100 ms, 95th percentile 115 ms | ✓ |
-| M5 | 155-slice BraTS propagates in under 15 s; result in all three views | 11.4 s first run, 4.6 s after; mask in all three views and in 3D | ✓ time; ◐ progress and Cancel (see M5) |
+| M5 | 155-slice BraTS propagates in under 15 s; result in all three views | 11.4 s first run, 4.6 s after (146 slices in 10.0 s with streaming); mask in all three views and in 3D; the bar counts slices and Cancel stops SAM2 | ✓ |
 | M6 | Opacity change applies to all views within one frame | One renderer redraws all three views in the same frame | ✓ |
 | M7 | Exported mask opens aligned with the scan in 3D Slicer and ITK-SNAP | `ernie_T1_mask.nii.gz` (written in the browser) sits on the clicked eye in both | ✓ |
 
@@ -107,10 +107,14 @@ Requirement text and where we stand:
 - Starts automatically after each prompt: yes, 0.8 s after the last click (on by default). Since
   12 Dec there is no Propagate button any more (no batch button); see decisions.md.
 - Both directions from the prompted slice: yes.
-- Progress bar and Cancel: built in the front end. With `/propagate` (as measured above) the bar
-  shows no slice count and Cancel only stops the waiting in the browser. Since 12 Dec the backend has
-  `POST /propagate/stream` (docs/api-proposal.md): the bar counts slices and Cancel stops SAM2 on the
-  server; tested with a stand-in model, still to check on the RTX 4070.
+- Progress bar and Cancel: yes, since 12 Dec with `POST /propagate/stream` (docs/api-proposal.md).
+  Checked on the RTX 4070 the same day: the line counts "Propagating: n of up to 201 slices" and the
+  slices appear one by one; Cancel after 52 slices stopped SAM2 on the server at frame 51 of 78 (the
+  backend log stops there); a newer click stops the busy run and the new one runs normally. The
+  runs in the table above used the older `/propagate` (no slice count, Cancel only in the browser).
+- With streaming, a one-click BraTS 00000 run that took the whole brain (146 slices, 1419 mL) ran in
+  10.0 s; Ernie's eye gave 30 slices, 8.1 mL in 12.8 s on the first run after a server start, about
+  8 s of it loading the 256 slices once (the count shows 0 meanwhile).
 
 **Finding: the mask drifts.** The only stopping rule is "mask under 10 pixels". In run 1 the mask
 stopped by itself upwards but went down past the tumour onto tissue at the base of the brain; in
@@ -136,5 +140,4 @@ On BraTS 00000, 1 include and 3 exclude clicks gave predicted IoU 0.60.
 
 ## Open before the freeze (12 Dec)
 
-- Check `POST /propagate/stream` on the RTX 4070: the bar counts slices, Cancel stops SAM2.
 - Stopping rule against drift (Michaela), checked with Dice.
