@@ -104,8 +104,8 @@ surface in the 3D view. On ernie_T1 (one include click in an eye, predicted IoU 
 
 Requirement text and where we stand:
 
-- Starts automatically after each prompt: yes, 0.8 s after the last click (on by default; a
-  Propagate button stays for manual runs, see decisions.md, 5 Dec).
+- Starts automatically after each prompt: yes, 0.8 s after the last click (on by default). Since
+  12 Dec there is no Propagate button any more (no batch button); see decisions.md.
 - Both directions from the prompted slice: yes.
 - Progress bar and Cancel: built in the front end. With the current `/propagate` the bar shows no
   slice count and Cancel only stops the waiting in the browser; real progress and stopping SAM2 on
