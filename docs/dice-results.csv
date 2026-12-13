@@ -1,0 +1,4 @@
+time,mask,reference,region,dice,mask_ml,reference_ml,mask_slices,reference_slices,note
+2026-12-13T14:39:26,BraTS2021_00000_flair_mask.nii.gz,BraTS2021_00000_seg.nii.gz,whole tumour,0.3283,248.026,57.305,46–149 (104 slices),49–95 (47 slices),"BraTS 00000, mask from Asen's app run"
+2026-12-13T14:39:26,BraTS2021_00000_flair_mask.nii.gz,BraTS2021_00000_seg.nii.gz,tumour core,0.2789,248.026,44.469,46–149 (104 slices),49–91 (43 slices),"BraTS 00000, mask from Asen's app run"
+2026-12-13T14:39:26,BraTS2021_00000_flair_mask.nii.gz,BraTS2021_00000_seg.nii.gz,enhancing tumour,0.207,248.026,32.731,46–149 (104 slices),49–91 (43 slices),"BraTS 00000, mask from Asen's app run"
